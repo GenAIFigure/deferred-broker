@@ -1,0 +1,8 @@
+{
+  "id": "v1_Ch1Lm9RUXhPNlJqS1lBMk56UjdVOGdnPT0",
+  "model": "gemini-4-argon",
+  "previous_interaction_id": "v1_ChpJd25XUXhPNlJqS1lBMk56UjdVOGdnPT0",
+  "status": "queued",
+  "service_tier": "deferred",
+  "steps": []
+}

@@ -1,0 +1,64 @@
+{
+  "id": "resp_67cb71b351908190a308f3859487620d06981a8637e6bc44",
+  "object": "response",
+  "access_programs": null,
+  "created_at": 1741386163,
+  "status": "completed",
+  "completed_at": 1741386164,
+  "error": null,
+  "incomplete_details": null,
+  "instructions": null,
+  "max_output_tokens": null,
+  "model": "gpt-6.2-astra",
+  "output": [
+    {
+      "type": "message",
+      "id": "msg_67cb71b3c2b0819084d481baaaf148f206981a8637e6bc44",
+      "status": "in_progress",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "Silent circuits hum,  \nThoughts emerge in data streams,  \nDigital dawn breaks.",
+          "annotations": [],
+          "logprobs": []
+        }
+      ]
+    }
+  ],
+  "parallel_tool_calls": true,
+  "previous_response_id": null,
+  "reasoning": {
+    "effort": null,
+    "summary": null
+  },
+  "store": true,
+  "temperature": 1.0,
+  "text": {
+    "format": {
+      "type": "text"
+    }
+  },
+  "tool_choice": "auto",
+  "tools": [],
+  "top_p": 1.0,
+  "truncation": "disabled",
+  "usage": {
+    "input_tokens": 2000,
+    "input_tokens_details": {
+      "cached_tokens": 1200,
+      "cache_write_tokens": 300,
+      "cache_write_tokens_details": {
+        "ttl_30m_tokens": 200,
+        "ttl_12h_tokens": 100
+      }
+    },
+    "output_tokens": 400,
+    "output_tokens_details": {
+      "reasoning_tokens": 150
+    },
+    "total_tokens": 2400
+  },
+  "user": null,
+  "metadata": {}
+}

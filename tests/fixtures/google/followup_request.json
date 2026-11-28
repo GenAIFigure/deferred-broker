@@ -1,0 +1,8 @@
+{
+  "model": "gemini-4-argon",
+  "previous_interaction_id": "PREVIOUS_INTERACTION_ID",
+  "input": "Draft a one-paragraph rollout checklist for adding a circuit breaker to a payment gateway client without causing false trips.",
+  "service_tier": "deferred",
+  "background": true,
+  "store": true
+}

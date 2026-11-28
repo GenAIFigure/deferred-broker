@@ -1,0 +1,22 @@
+services:
+  broker:
+    # One broker process per database volume; do not scale this service.
+    build: .
+    image: deferred-broker:local
+    env_file: .env
+    ports:
+      # Bound to localhost. Put a TLS reverse proxy in front to expose it.
+      - "127.0.0.1:${BROKER_PORT:-8080}:8080"
+    volumes:
+      - broker-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  broker-data:

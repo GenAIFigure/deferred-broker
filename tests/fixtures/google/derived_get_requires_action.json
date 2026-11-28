@@ -1,0 +1,21 @@
+{
+  "id": "v1_derived_requires_action",
+  "model": "gemini-4-argon",
+  "status": "requires_action",
+  "service_tier": "deferred",
+  "steps": [
+    {
+      "type": "function_call",
+      "id": "fc_derived_1",
+      "name": "get_price",
+      "arguments": {
+        "sku": "A-100"
+      }
+    }
+  ],
+  "usage": {
+    "total_input_tokens": 40,
+    "total_output_tokens": 12,
+    "total_tokens": 52
+  }
+}

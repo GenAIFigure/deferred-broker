@@ -1,0 +1,8 @@
+{
+  "id": "v1_ChdXS0l4YWZXTk9xbk0xZThQczhEcmlROBIXV0tJeGFmV05PcW5NMWU4UHM4RHJpUTg",
+  "status": "cancelled",
+  "created": "2026-08-17T18:00:00Z",
+  "updated": "2026-08-17T18:00:02Z",
+  "object": "interaction",
+  "model": "gemini-3.8-flash"
+}

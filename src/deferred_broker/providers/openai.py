@@ -1,0 +1,196 @@
+"""OpenAI Responses API adapter for background requests with completion windows.
+
+Sources (checked 2026-11-28):
+  https://developers.openai.com/api/docs/guides/background
+  https://developers.openai.com/api/docs/api-reference/responses/create
+  https://developers.openai.com/api/docs/api-reference/responses/get
+  https://developers.openai.com/api/docs/api-reference/responses/cancel
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from pydantic import SecretStr
+
+from deferred_broker.logging import get_logger, sanitise
+from deferred_broker.providers import http
+from deferred_broker.providers.base import (
+    ToolCall,
+    TurnHandle,
+    TurnRequest,
+    TurnStatus,
+    Usage,
+)
+from deferred_broker.states import JobState
+
+log = get_logger(__name__)
+
+DEFAULT_BASE_URL = "https://api.openai.com/v1"
+WINDOW_TIERS = ("2h", "8h")
+
+# Vendor status -> broker state. A completed response that contains function
+# calls is reported as requires_action (see parse_response).
+STATUS_MAP: dict[str, JobState] = {
+    "queued": JobState.QUEUED,
+    "in_progress": JobState.IN_PROGRESS,
+    "completed": JobState.COMPLETED,
+    "failed": JobState.FAILED,
+    "cancelled": JobState.CANCELLED,
+    "incomplete": JobState.INCOMPLETE,
+}
+
+
+def _int(value: Any) -> int:
+    return value if isinstance(value, int) else 0
+
+
+def parse_usage(raw: Any) -> Usage | None:
+    if not isinstance(raw, dict):
+        return None
+    in_details = raw.get("input_tokens_details") or {}
+    out_details = raw.get("output_tokens_details") or {}
+    writes = _int(in_details.get("cache_write_tokens"))
+    ttl = in_details.get("cache_write_tokens_details")
+    if isinstance(ttl, dict):
+        write_30m, write_12h = _int(ttl.get("ttl_30m_tokens")), _int(ttl.get("ttl_12h_tokens"))
+    else:
+        # Unverified: cache writes without a TTL breakdown are priced as 30-minute writes.
+        write_30m, write_12h = writes, 0
+    return Usage(
+        input_tokens=_int(raw.get("input_tokens")),
+        cached_input_tokens=_int(in_details.get("cached_tokens")),
+        cache_write_30m_tokens=write_30m,
+        cache_write_12h_tokens=write_12h,
+        output_tokens=_int(raw.get("output_tokens")),
+        reasoning_tokens=_int(out_details.get("reasoning_tokens")),
+    )
+
+
+def parse_response(data: dict[str, Any]) -> TurnStatus:
+    status = str(data.get("status"))
+    state = STATUS_MAP.get(status)
+    if state is None:
+        log.warning("unknown OpenAI status, treated as in_progress", extra={"status": status})
+        state = JobState.IN_PROGRESS
+
+    texts: list[str] = []
+    calls: list[ToolCall] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "message":
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") == "output_text":
+                    texts.append(str(part.get("text", "")))
+        elif item.get("type") == "function_call":
+            calls.append(
+                ToolCall(
+                    call_id=str(item.get("call_id", "")),
+                    name=str(item.get("name", "")),
+                    arguments=str(item.get("arguments", "")),
+                )
+            )
+    if state is JobState.COMPLETED and calls:
+        state = JobState.REQUIRES_ACTION
+
+    error: str | None = None
+    err = data.get("error")
+    if isinstance(err, dict):
+        error = ": ".join(str(p) for p in (err.get("code"), err.get("message")) if p)
+    details = data.get("incomplete_details")
+    if error is None and isinstance(details, dict) and details.get("reason"):
+        error = f"incomplete: {details['reason']}"
+
+    return TurnStatus(
+        state=state,
+        vendor_status=status,
+        output_text="".join(texts) if texts else None,
+        usage=parse_usage(data.get("usage")),
+        error=sanitise(error),
+        tool_calls=tuple(calls),
+    )
+
+
+def build_body(request: TurnRequest, previous_response_id: str | None = None) -> dict[str, Any]:
+    if request.tool_results and request.input is not None:
+        raise ValueError("send either input or tool results, not both")
+    body: dict[str, Any] = {
+        "model": request.model,
+        "background": True,
+        "store": True,  # follow-ups and retrieval need the stored response
+        "service_tier": "default",  # windows require Standard processing
+    }
+    if request.tool_results:
+        body["input"] = [
+            {"type": "function_call_output", "call_id": r.call_id, "output": r.output}
+            for r in request.tool_results
+        ]
+    else:
+        body["input"] = request.input or ""
+    if request.instructions:
+        # Unverified: `instructions` as a create field; seen only on the Response object.
+        body["instructions"] = request.instructions
+    if request.max_output_tokens is not None:
+        # Unverified: `max_output_tokens` as a create field; seen on the Response object and
+        # as an incomplete reason.
+        body["max_output_tokens"] = request.max_output_tokens
+    if request.tier in WINDOW_TIERS:
+        options: dict[str, Any] = {"completion_window": request.tier}
+        if request.continuation_id:
+            options["continuation_id"] = request.continuation_id
+        body["background_options"] = options
+    if previous_response_id:
+        body["previous_response_id"] = previous_response_id
+    return body
+
+
+class OpenAIProvider:
+    name = "openai"
+    tiers: tuple[str, ...] = ("soonest", "2h", "8h")
+    supports_followups = True
+    time_scale = 1.0
+
+    def __init__(
+        self,
+        api_key: SecretStr,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        # base_url is a constructor argument for tests only, never read from the environment.
+        self._key = api_key
+        self._base = base_url.rstrip("/")
+        self._client = client or http.new_client()
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._key.get_secret_value()}"}
+
+    async def submit(self, request: TurnRequest) -> TurnHandle:
+        data = await http.create(
+            self._client, f"{self._base}/responses", build_body(request), self._headers()
+        )
+        return TurnHandle(str(data["id"]), parse_response(data))
+
+    async def continue_(self, previous_vendor_id: str, request: TurnRequest) -> TurnHandle:
+        body = build_body(request, previous_response_id=previous_vendor_id)
+        data = await http.create(self._client, f"{self._base}/responses", body, self._headers())
+        return TurnHandle(str(data["id"]), parse_response(data))
+
+    async def fetch(self, vendor_id: str) -> TurnStatus:
+        data = await http.get(
+            self._client, f"{self._base}/responses/{quote(vendor_id, safe='')}", self._headers()
+        )
+        return parse_response(data)
+
+    async def cancel(self, vendor_id: str) -> TurnStatus:
+        # Unverified: which statuses can be cancelled; the broker forwards only for
+        # queued and in_progress and maps a vendor 4xx to 409.
+        url = f"{self._base}/responses/{quote(vendor_id, safe='')}/cancel"
+        data = await http.post(self._client, url, self._headers(), "cancel")
+        return parse_response(data)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()

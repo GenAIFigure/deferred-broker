@@ -1,0 +1,5 @@
+{
+  "model": "gpt-6.2-astra",
+  "input": "Write a very long novel about otters in space.",
+  "background": true
+}

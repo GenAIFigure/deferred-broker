@@ -1,0 +1,7 @@
+{
+  "model": "gemini-4-argon",
+  "input": "In two sentences, explain how a circuit breaker differs from exponential backoff in a distributed microservice architecture.",
+  "service_tier": "deferred",
+  "background": true,
+  "store": true
+}

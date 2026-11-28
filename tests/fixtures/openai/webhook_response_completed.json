@@ -1,0 +1,8 @@
+{
+  "id": "evt_abc123",
+  "type": "response.completed",
+  "created_at": 1719168000,
+  "data": {
+    "id": "resp_abc123"
+  }
+}

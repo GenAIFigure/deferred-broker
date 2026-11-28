@@ -1,0 +1,12 @@
+{
+  "id": "v1_derived_failed",
+  "model": "gemini-4-argon",
+  "status": "failed",
+  "service_tier": "deferred",
+  "errors": [
+    {
+      "code": "derived-example",
+      "message": "derived example message"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "interaction": {
+    "id": "v1_ChdPU0F4YWFtNkFwS2kxZThQZ05lbXdROBIXT1NBeGFhbTZBcEtpMWU4UGdOZW13UTg",
+    "status": "completed",
+    "usage": {
+      "total_tokens": 790,
+      "total_input_tokens": 533,
+      "input_tokens_by_modality": [
+        {
+          "modality": "text",
+          "tokens": 533
+        }
+      ],
+      "total_output_tokens": 27,
+      "output_tokens_by_modality": [
+        {
+          "modality": "text",
+          "tokens": 27
+        }
+      ],
+      "total_thought_tokens": 230
+    },
+    "created": "2026-05-10T22:14:16Z",
+    "updated": "2026-05-10T22:14:16Z",
+    "object": "interaction"
+  },
+  "event_type": "interaction.completed"
+}

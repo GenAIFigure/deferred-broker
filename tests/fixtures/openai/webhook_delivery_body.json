@@ -1,0 +1,9 @@
+{
+  "object": "event",
+  "id": "evt_685343a1381c819085d44c354e1b330e",
+  "type": "response.completed",
+  "created_at": 1750287018,
+  "data": {
+    "id": "resp_abc123"
+  }
+}

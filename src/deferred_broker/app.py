@@ -1,0 +1,121 @@
+"""FastAPI app factory. The lifespan starts the poller and the webhook dispatcher.
+
+Run with: ``uvicorn deferred_broker.app:create_app --factory --workers 1``. The
+broker must run as one process: SQLite and the per-job locks are process-local.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections.abc import AsyncIterator, Callable
+
+import httpx
+from fastapi import FastAPI
+
+from deferred_broker import api, inbound
+from deferred_broker.config import Settings
+from deferred_broker.guard import RequestGuard
+from deferred_broker.logging import get_logger, register_secrets, setup_logging
+from deferred_broker.poller import Poller
+from deferred_broker.pricing import PriceTable
+from deferred_broker.providers.base import Provider
+from deferred_broker.providers.fake import FakeProvider
+from deferred_broker.providers.google import AdcToken, GoogleProvider, StaticToken, TokenSource
+from deferred_broker.providers.openai import OpenAIProvider
+from deferred_broker.ssrf import Resolver, system_resolver, vetted_client
+from deferred_broker.store import Store
+from deferred_broker.webhooks import WebhookQueue
+
+log = get_logger(__name__)
+
+
+def build_providers(settings: Settings) -> dict[str, Provider]:
+    providers: dict[str, Provider] = {}
+    if settings.fake_enabled:
+        providers["fake"] = FakeProvider(speed=settings.fake_speed)
+    if settings.openai_api_key is not None:
+        providers["openai"] = OpenAIProvider(settings.openai_api_key)
+    if settings.google_enabled and settings.google_project_id is not None:
+        tokens: TokenSource = (
+            StaticToken(settings.google_access_token)
+            if settings.google_access_token is not None
+            else AdcToken()
+        )
+        providers["google"] = GoogleProvider(settings.google_project_id, tokens)
+    return providers
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    providers: dict[str, Provider] | None = None,
+    webhook_client: httpx.AsyncClient | None = None,
+    resolver: Resolver = system_resolver,
+    clock: Callable[[], float] = time.time,
+    background: bool = True,
+    configure_logging: bool = True,
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    register_secrets(settings.secret_values())
+    if configure_logging:
+        setup_logging(settings.log_level)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings.webhook_allow_private:
+            log.warning(
+                "BROKER_WEBHOOK_ALLOW_PRIVATE=true: webhooks may reach private and loopback "
+                "addresses. Use this for local tests only."
+            )
+        if settings.webhook_allow_http:
+            log.warning("BROKER_WEBHOOK_ALLOW_HTTP=true: webhooks may be sent without TLS.")
+        store = Store(settings.db_path)
+        active = providers if providers is not None else build_providers(settings)
+        client = webhook_client or vetted_client(settings, resolver)
+        webhooks = WebhookQueue(store, settings, client, clock=clock)
+        poller = Poller(store, active, settings, webhooks, clock=clock)
+        app.state.settings = settings
+        app.state.store = store
+        app.state.providers = active
+        app.state.prices = PriceTable.load_default()
+        app.state.poller = poller
+        app.state.webhooks = webhooks
+        app.state.resolver = resolver
+        app.state.clock = clock
+        # One process owns the database, so a job still in submitting lost its submit.
+        poller.fail_stale_submits()
+        log.info("broker started", extra={"providers": sorted(active)})
+        tasks: list[asyncio.Task[None]] = []
+        if background:
+            tasks = [
+                asyncio.create_task(poller.run(), name="poller"),
+                asyncio.create_task(webhooks.run(), name="webhooks"),
+            ]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            for provider in active.values():
+                await provider.aclose()
+            await client.aclose()
+            store.close()
+
+    app = FastAPI(
+        title="deferred-broker",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.add_middleware(RequestGuard, settings=settings)
+    app.include_router(api.public)
+    app.include_router(api.router)
+    app.include_router(inbound.router)
+    return app

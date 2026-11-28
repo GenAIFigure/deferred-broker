@@ -1,0 +1,22 @@
+{
+  "id": "v1_ChpJd25XUXhPNlJqS1lBMk56UjdVOGdnPT0",
+  "model": "gemini-4-argon",
+  "status": "completed",
+  "service_tier": "deferred",
+  "steps": [
+    {
+      "type": "model_output",
+      "content": [
+        {
+          "type": "text",
+          "text": "Exponential backoff increases the wait time between retries to give a struggling service time to recover. A circuit breaker stops sending requests once failures pass a threshold, failing fast until the downstream service is healthy again."
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "total_input_tokens": 27,
+    "total_output_tokens": 41,
+    "total_tokens": 68
+  }
+}
