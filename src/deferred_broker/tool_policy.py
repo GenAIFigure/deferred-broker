@@ -31,7 +31,7 @@ an address: no URL rule applies to it, only the known formats below.
 A value looks like a secret when it holds a well-known credential format
 (``_KNOWN_TOKEN``: ``sk-`` API keys of OpenAI and other vendors, Stripe, GitHub,
 GitLab, Slack, AWS access key ids, Google API keys and OAuth tokens, Hugging Face,
-npm, PyPI, Shopify, SendGrid, ``whsec_`` secrets, and JWTs). That applies to every
+npm, PyPI, Shopify, SendGrid, ``whsec_`` secrets; ``_JWT``: JWTs). That applies to every
 configuration string under any field name, prose included: a tool ``description``
 that quotes an example key such as ``AKIAIOSFODNN7EXAMPLE`` is refused, because an
 example and a pasted live key have the same shape.
@@ -173,7 +173,8 @@ _FILTER_TYPES = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "in", "nin"})
 # A whole value of the form "Bearer <token>", under any key name.
 _BEARER_VALUE = re.compile(r"bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 # Well-known credential formats, as a token not preceded by a letter or digit. Each has
-# a minimum length, so a word such as "sk-learn" or "task-runner" does not match.
+# a minimum length, so a word such as "sk-learn" or "task-runner" does not match. JWTs
+# are found apart (_JWT); _known_spans matches both as one alternation would.
 _KNOWN_TOKEN = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"sk-[A-Za-z0-9_-]{32,}"  # sk- API keys (OpenAI sk-, sk-proj-, sk-svcacct-, others)
@@ -192,9 +193,19 @@ _KNOWN_TOKEN = re.compile(
     r"|pypi-[A-Za-z0-9_-]{50,}"
     r"|shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}"  # Shopify
     r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"  # SendGrid
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*"  # JWT (JWS compact)
     r")"
 )
+# JWTs (JWS compact) are matched apart: as one more alternative above, the check read from
+# every "eyJ" after a "-" or "_" to the end of the run, quadratic in the run's length.
+# _JWT starts only where a run of base64url characters starts and checks what follows
+# the run once (a dot, a part of 10 or more, a dot), then looks in the run for an "eyJ"
+# not preceded by a letter or digit, with 10 or more of the run after it (_JWT_START).
+_JWT = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"(?=(?P<run>[A-Za-z0-9_-]*+)\.[A-Za-z0-9_-]{10,}+\.(?P<tail>[A-Za-z0-9_-]*+))"
+    r"(?:[A-Za-z0-9_-]*?[_-])??eyJ[A-Za-z0-9_-]{10}"
+)
+_JWT_START = re.compile(r"(?<![A-Za-z0-9])eyJ")
 # Opaque runs in a URL (see the module docstring for the rule and its measured miss rate).
 OPAQUE_MIN_LENGTH = 32
 # ``/`` is in the alphabet because standard base64 uses it; a literal ``/`` in a path
@@ -310,6 +321,55 @@ def _opaque(text: str) -> bool:
     return False
 
 
+def _known_spans(text: str) -> Iterator[tuple[int, int]]:
+    """``(start, end)`` of each well-known credential format in ``text``, JWTs included.
+
+    The spans one alternation of all formats would match: leftmost first, not overlapping
+    (no other format starts with ``eyJ``, so none starts where a JWT does). Each pattern
+    searches on from where it stands, never again from the start, so the time is linear
+    in the length of ``text``.
+    """
+    runs = _JWT.finditer(text)
+    run = next(runs, None)
+
+    def jwt_from(pos: int) -> tuple[int, int] | None:
+        # The first JWT that starts at or after pos. Runs come in order, and a run without
+        # a start at or after pos has none for a later pos either.
+        nonlocal run
+        while run is not None:
+            start = _JWT_START.search(text, max(run.start(), pos), run.end("run") - 10)
+            if start:
+                return start.start(), run.end("tail")
+            run = next(runs, None)
+        return None
+
+    other = _KNOWN_TOKEN.search(text)
+    jwt = jwt_from(0)
+    while True:
+        if other and (jwt is None or other.start() < jwt[0]):
+            span = other.span()
+        elif jwt:
+            span = jwt
+        else:
+            return
+        yield span
+        # A match that starts inside the span just taken is not one any more.
+        if other and other.start() < span[1]:
+            other = _KNOWN_TOKEN.search(text, span[1])
+        if jwt and jwt[0] < span[1]:
+            jwt = jwt_from(span[1])
+
+
+def _redact_known(text: str) -> str:
+    """``text`` with each well-known credential format replaced by REDACTED."""
+    pieces: list[str] = []
+    end = 0
+    for start, stop in _known_spans(text):
+        pieces += (text[end:start], REDACTED)
+        end = stop
+    return "".join(pieces) + text[end:]
+
+
 def secret_like(text: str, *, opaque: bool = False) -> bool:
     """True for text holding a well-known credential format or a JWT.
 
@@ -318,7 +378,11 @@ def secret_like(text: str, *, opaque: bool = False) -> bool:
     """
     if not text or text == REDACTED:
         return False
-    return _KNOWN_TOKEN.search(text) is not None or (opaque and _opaque(text))
+    return (
+        _KNOWN_TOKEN.search(text) is not None
+        or _JWT.search(text) is not None
+        or (opaque and _opaque(text))
+    )
 
 
 def _data_url(value: str) -> bool:
@@ -543,7 +607,7 @@ def _redact_url(value: str) -> str:
     path = "/".join(REDACTED if _secret_segment(seg) else seg for seg in parts.path.split("/"))
     url = urlunsplit((parts.scheme, netloc, path, scrub(parts.query), scrub(parts.fragment)))
     # A known format elsewhere (a host name label, for example) is cut out as well.
-    return _KNOWN_TOKEN.sub(REDACTED, url)
+    return _redact_known(url)
 
 
 def _copy(value: Any) -> Any:
@@ -594,7 +658,7 @@ def redact_tool_credentials(tools: list[Any] | None) -> list[Any] | None:
         elif _bearer_value(value):
             replacements.append((container, slot, REDACTED))
         elif _token_value(value):
-            replacements.append((container, slot, _KNOWN_TOKEN.sub(REDACTED, value)))
+            replacements.append((container, slot, _redact_known(value)))
     for container, slot, new in replacements:
         container[slot] = new  # type: ignore[index]
     for parent, key in removals:

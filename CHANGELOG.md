@@ -4,7 +4,13 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
-No changes yet.
+### Security
+
+- The credential check on tool declarations at `POST /jobs` and the redaction in job detail no longer take quadratic time on a value shaped like many JWT starts (`-eyJ` repeated). One such declaration at the 256 KiB limit is admitted and held the event loop for about 18 s at submit and again on every read of the job's detail; both now take under 0.1 s. JWTs are matched by their own pattern, and the same values are refused and redacted as before.
+
+### Changed
+
+- The CI smoke test reads the broker's JSON answers with `jq` instead of piping them into `python3`.
 
 ## [1.3.0] - 2026-11-29
 

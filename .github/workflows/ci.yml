@@ -99,7 +99,9 @@ jobs:
           persist-credentials: false
       - run: docker build --tag deferred-broker:ci .
       # Starts the image as compose does (read-only root, no capabilities) with the fake
-      # provider, waits for /health and runs one fake job to its end.
+      # provider, waits for /health and runs one fake job to its end. jq (on the runner
+      # image) reads each JSON answer; an empty answer, more than one JSON document or a
+      # missing field fails the step.
       - name: Smoke test
         run: |
           token="$(openssl rand -hex 32)"
@@ -114,10 +116,10 @@ jobs:
           job="$(curl -fsS -X POST http://127.0.0.1:8080/jobs \
             -H "Authorization: Bearer $token" -H 'content-type: application/json' \
             -d '{"provider": "fake", "model": "fake-ok", "input": "hello", "tier": "2h"}' \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')"
+            | jq -ers 'select(length == 1) | .[0].id')"
           for _ in $(seq 1 60); do
             state="$(curl -fsS "http://127.0.0.1:8080/jobs/$job" -H "Authorization: Bearer $token" \
-              | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"])')"
+              | jq -ers 'select(length == 1) | .[0].state')"
             [ "$state" = completed ] && break
             sleep 1
           done
