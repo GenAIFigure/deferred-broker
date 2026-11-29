@@ -86,9 +86,9 @@ from __future__ import annotations
 import itertools
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 
 # Values under these keys are JSON schemas or grammars, not configuration. Compared
 # after normalising like credential names, so camelCase spellings match too.
@@ -412,6 +412,12 @@ def _secret_segment(segment: str) -> bool:
     return secret_like(decoded, opaque=True)
 
 
+# urlsplit keeps its last 128 results (functools.lru_cache), so each checked URL, up to
+# 256 KiB, would stay alive after its request. The undecorated function parses the same
+# way; should a later Python drop the cache, urlsplit itself is used.
+_urlsplit: Callable[[str], SplitResult] = getattr(urlsplit, "__wrapped__", urlsplit)
+
+
 def _url_has_credentials(value: str) -> bool:
     """True for a URL with userinfo, a credential-named parameter or a secret-like part.
 
@@ -421,7 +427,7 @@ def _url_has_credentials(value: str) -> bool:
     cannot slip past.
     """
     try:
-        parts = urlsplit(value.strip())
+        parts = _urlsplit(value.strip())
     except ValueError:
         return "@" in value or "?" in value or secret_like(unquote(value), opaque=True)
     params = _params(parts.query) + _params(parts.fragment)
@@ -442,33 +448,84 @@ def _segment(key: str) -> str:
 
 
 Container = dict[str, Any] | list[Any]
+# Where a field sits: ``(parent, step)``, the step being the key of a dict entry (as
+# ``str``) or the index of a list element, and ``(None, i)`` standing for ``tools[i]``.
+# A field's path shares its parent's link, so the walk never writes out the keys above
+# a field; ``_path_text`` builds the text only for a path that is shown.
+type _Path = tuple[_Path | None, str | int]
 
 
-def _walk(tools: list[Any]) -> Iterator[tuple[str, str, Container, str | int, Any]]:
+def _path_text(path: _Path) -> str:
+    """The text of ``path``, such as ``tools[0].config['API-Key'][2]``. Iterative."""
+    steps: list[str | int] = []
+    link: _Path | None = path
+    while link is not None:
+        link, step = link
+        steps.append(step)
+    # The outermost step is the index of the tool.
+    tool = steps.pop()
+    return f"tools[{tool}]" + "".join(
+        [_segment(step) if isinstance(step, str) else f"[{step}]" for step in reversed(steps)]
+    )
+
+
+def _tools_entered(tools: list[Any]) -> Iterator[tuple[_Path, Container]]:
+    """The tools the walk enters, in order, each with its path: those with fields."""
+    for i, tool in enumerate(tools):
+        if isinstance(tool, dict | list):
+            yield (None, i), tool
+
+
+def _children_entered(path: _Path, node: Container) -> Iterator[tuple[_Path, Container]]:
+    """The children of ``node`` the walk enters, in order, each with its path.
+
+    Only dicts and lists have fields to yield, so a scalar is not entered. Values under
+    schema keys are not entered either, and a credential field is refused or dropped
+    whole, so it is not entered.
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, dict | list):
+                name = str(key)
+                if not _schema_key(name) and not _credential_field(name, node):
+                    yield (path, name), value
+    else:
+        for j, value in enumerate(node):
+            if isinstance(value, dict | list):
+                yield (path, j), value
+
+
+def _walk(tools: list[Any]) -> Iterator[tuple[_Path, str, Container, str | int, Any]]:
     """Yield ``(path, name, container, slot, value)`` for every configuration field.
 
-    ``name`` is the key of a dict entry and empty for a list element. Values under
-    schema keys are yielded (their key name counts) but not entered. Iterative, so a
-    deeply nested declaration cannot exhaust the stack.
+    ``path`` is a ``_Path`` link, written out by ``_path_text`` only for the fields a
+    refusal names. ``name`` is the key of a dict entry (as ``str``) and empty for a list
+    element; ``slot`` is the key or index as it stands in ``container``. Values under
+    schema keys and credential fields are yielded (their key name counts) but not
+    entered. The fields of a container come in order, then the subtree of each child it
+    enters in full before the next.
+
+    Iterative, so a deeply nested declaration cannot exhaust the stack, and the extra
+    memory grows with the depth, not with the number of fields: one iterator per open
+    container, over the children still to enter. Each container is read twice, for its
+    fields and then for the children to enter, so the tree must not change during the
+    walk; callers apply their edits after it.
     """
-    stack: list[tuple[str, Any]] = [(f"tools[{i}]", tool) for i, tool in enumerate(tools)]
-    stack.reverse()
+    stack: list[Iterator[tuple[_Path, Container]]] = [_tools_entered(tools)]
     while stack:
-        path, node = stack.pop()
-        children: list[tuple[str, Any]] = []
+        entry = next(stack[-1], None)
+        if entry is None:
+            stack.pop()
+            continue
+        path, node = entry
         if isinstance(node, dict):
             for key, value in node.items():
-                child = path + _segment(str(key))
-                yield child, str(key), node, key, value
-                # A credential field is refused or dropped whole, so it is not entered.
-                if not _schema_key(str(key)) and not _credential_field(str(key), node):
-                    children.append((child, value))
-        elif isinstance(node, list):
+                name = str(key)
+                yield (path, name), name, node, key, value
+        else:
             for j, value in enumerate(node):
-                child = f"{path}[{j}]"
-                yield child, "", node, j, value
-                children.append((child, value))
-        stack.extend(reversed(children))
+                yield (path, j), "", node, j, value
+        stack.append(_children_entered(path, node))
 
 
 def _empty(value: Any) -> bool:
@@ -501,39 +558,52 @@ def _url_value(name: str, value: Any) -> bool:
     return _url_has_credentials(value)
 
 
+def _findings(tools: list[Any]) -> Iterator[_Path]:
+    """The path of each field that carries a credential, in walk order, not written out."""
+    for path, name, container, _, value in _walk(tools):
+        if (
+            (_credential_field(name, container) and not _empty(value))
+            or _url_value(name, value)
+            or _bearer_value(value)
+            or _token_value(value)
+        ):
+            yield path
+
+
 def credential_paths(tools: list[Any] | None) -> list[str]:
     """Paths such as ``tools[0].authorization`` of fields that carry a credential."""
-    return [
-        path
-        for path, name, container, _, value in _walk(tools or [])
-        if (_credential_field(name, container) and not _empty(value))
-        or _url_value(name, value)
-        or _bearer_value(value)
-        or _token_value(value)
-    ]
+    return [_path_text(path) for path in _findings(tools or [])]
+
+
+def _containers(node: Container) -> Iterator[Container]:
+    """The dicts and lists directly inside ``node``, in order."""
+    for value in node.values() if isinstance(node, dict) else node:
+        if isinstance(value, dict | list):
+            yield value
 
 
 def nesting_depth(value: Any) -> int:
     """Levels of dicts and lists in ``value``; a scalar is 0. Iterative, no recursion.
 
-    Stops at TOOLS_MAX_DEPTH + 1: a deeper value reports that, not its full depth.
+    Stops at TOOLS_MAX_DEPTH + 1: a deeper value reports that, not its full depth. The
+    extra memory grows with the depth only: one iterator per open container, over the
+    containers in it, so a scalar costs no memory.
     """
+    if not isinstance(value, dict | list):
+        return 0
     deepest = 0
-    stack: list[tuple[Any, int]] = [(value, 0)]
+    # The open containers, outermost first: their number is the depth of the last one.
+    stack: list[Iterator[Container]] = [_containers(value)]
     while stack:
-        node, depth = stack.pop()
-        if isinstance(node, dict):
-            children: Any = node.values()
-        elif isinstance(node, list):
-            children = node
-        else:
-            continue
-        depth += 1
-        deepest = max(deepest, depth)
-        if depth > TOOLS_MAX_DEPTH:
+        if len(stack) > TOOLS_MAX_DEPTH:
             # Deep enough to refuse; walking further only costs time.
-            return depth
-        stack.extend((child, depth) for child in children)
+            return len(stack)
+        deepest = max(deepest, len(stack))
+        child = next(stack[-1], None)
+        if child is None:
+            stack.pop()
+        else:
+            stack.append(_containers(child))
     return deepest
 
 
@@ -565,12 +635,18 @@ def check_tool_bounds(
 
 
 def check_tools(tools: list[Any] | None) -> str | None:
-    """A rejection message naming the offending paths, or None. Never quotes a value."""
-    paths = credential_paths(tools)
-    if not paths:
+    """A rejection message naming the offending paths, or None. Never quotes a value.
+
+    It names the first _MAX_REPORTED paths and counts the others, so only the paths it
+    names are written out.
+    """
+    findings = _findings(tools or [])
+    named = [_path_text(path) for path in itertools.islice(findings, _MAX_REPORTED)]
+    if not named:
         return None
-    shown = ", ".join(paths[:_MAX_REPORTED])
-    more = f" and {len(paths) - _MAX_REPORTED} more" if len(paths) > _MAX_REPORTED else ""
+    others = sum(1 for _ in findings)
+    shown = ", ".join(named)
+    more = f" and {others} more" if others else ""
     return (
         f"tool declarations must not carry credentials: {shown}{more}. Remove "
         "authorization values, headers, keys and tokens, and credentials in URLs"
@@ -579,7 +655,7 @@ def check_tools(tools: list[Any] | None) -> str | None:
 
 def _redact_url(value: str) -> str:
     try:
-        parts = urlsplit(value.strip())
+        parts = _urlsplit(value.strip())
     except ValueError:
         return REDACTED
 

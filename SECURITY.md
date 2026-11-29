@@ -22,7 +22,7 @@ CI runs on every push and pull request: lint, format and type checks and a lock 
 
 ## Protections
 
-This section describes what the broker enforces as of 1.3.0. [docs/architecture.md](docs/architecture.md#security-controls) has the full SSRF and secret-handling rules and the trust boundary diagram.
+This section describes what the broker enforces as of 1.3.1. [docs/architecture.md](docs/architecture.md#security-controls) has the full SSRF and secret-handling rules and the trust boundary diagram.
 
 Webhook signing
 

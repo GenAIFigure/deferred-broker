@@ -1,6 +1,6 @@
 # API reference
 
-The HTTP API of deferred-broker 1.3.0. The same routes are described by the OpenAPI schema at `GET /openapi.json` (behind the bearer token). Every route and handler is in `src/deferred_broker/api.py`, except `POST /webhooks/openai` in `src/deferred_broker/inbound.py`; authentication, body limits and the Host check run first, in `src/deferred_broker/guard.py`.
+The HTTP API of deferred-broker 1.3.1. The same routes are described by the OpenAPI schema at `GET /openapi.json` (behind the bearer token). Every route and handler is in `src/deferred_broker/api.py`, except `POST /webhooks/openai` in `src/deferred_broker/inbound.py`; authentication, body limits and the Host check run first, in `src/deferred_broker/guard.py`.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|

@@ -4,8 +4,12 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-11-29
+
 ### Security
 
+- The credential check on tool declarations at `POST /jobs` and the redaction in job detail no longer write out the path of every field. Each path repeated every key above it, and a key that is not a plain name is written with escapes, so one admitted declaration at the limits (256 KiB, 64 levels: 63 objects keyed by 64 private use characters around a list of integers) took about 4.7 GiB of allocations and 1.2 s CPU at submit, 3.5 GiB peak RSS, and the same again on every read of the job's detail (measured on Python 3.12). A path is now written out only for the fields a refusal names: the same declaration takes 0.03 MiB beyond the parsed request and 0.04 s at submit, and 1 MiB in job detail, the copy it shows. The depth check before it keeps one entry per open container instead of one per value: 31 MiB before, now under 0.1 MiB, for one tool of 500,000 integers, which the default 1 MiB body limit lets through to that check. The same declarations are refused, with the same message, and redacted as before.
+- The URL checks on tool declarations no longer go through the cache of `urllib.parse.urlsplit`, which kept the last 128 checked URLs alive after their requests: up to 64 MiB per process, or 256 MiB when the URLs hold characters outside the Basic Multilingual Plane.
 - The credential check on tool declarations at `POST /jobs` and the redaction in job detail no longer take quadratic time on a value shaped like many JWT starts (`-eyJ` repeated). One such declaration at the 256 KiB limit is admitted and held the event loop for about 18 s at submit and again on every read of the job's detail; both now take under 0.1 s. JWTs are matched by their own pattern, and the same values are refused and redacted as before.
 
 ### Changed

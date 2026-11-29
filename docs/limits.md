@@ -1,6 +1,6 @@
 # Limits and known gaps
 
-What deferred-broker 1.3.0 does not do, what it could not verify against the vendors, and the open points that are known and not fixed. Planned work is in the [roadmap](../ROADMAP.md).
+What deferred-broker 1.3.1 does not do, what it could not verify against the vendors, and the open points that are known and not fixed. Planned work is in the [roadmap](../ROADMAP.md).
 
 ## Scope and deployment
 

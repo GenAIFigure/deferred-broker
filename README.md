@@ -7,7 +7,7 @@
 
 deferred-broker is a small HTTP service that sends LLM work to the discounted deferred tiers of OpenAI (Responses API background requests with a `2h` or `8h` completion window) and Google (Interactions API with `service_tier: "deferred"`). It picks the cheapest tier that still meets your deadline, polls the vendor until each turn is done, sends a signed webhook when a job needs you, and reports list-price savings from the usage the vendor returns. It runs as one container with one SQLite file.
 
-Version 1.3.0, the first public release. OpenAI completion windows are a public beta; see [Limits](docs/limits.md). The broker opens only an empty database or one it created (schema version 10): databases from pre-release builds are refused, with no upgrade path.
+Version 1.3.1. The first public release was 1.3.0. OpenAI completion windows are a public beta; see [Limits](docs/limits.md). The broker opens only an empty database or one it created (schema version 10): databases from pre-release builds are refused, with no upgrade path.
 
 ## Why it exists
 
