@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import secrets
 import sqlite3
@@ -18,10 +19,10 @@ from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from deferred_broker.auth import check_bearer
-from deferred_broker.config import Settings
-from deferred_broker.logging import sanitise
+from deferred_broker.config import Settings, endpoint_for
+from deferred_broker.logging import get_logger, sanitise
 from deferred_broker.poller import JobLocks, Poller
-from deferred_broker.pricing import PriceTable, money
+from deferred_broker.pricing import PriceTable, billing_class, money
 from deferred_broker.providers.base import (
     Provider,
     ProviderError,
@@ -29,19 +30,28 @@ from deferred_broker.providers.base import (
     TurnHandle,
     TurnRequest,
 )
-from deferred_broker.ssrf import Resolver, WebhookURLError, validate_url
+from deferred_broker.ssrf import (
+    ResolveBusy,
+    Resolver,
+    ResolveTimeout,
+    WebhookURLError,
+    check_shape,
+    vet_host,
+)
 from deferred_broker.states import CANCELLABLE, CONTINUABLE, JobState
 from deferred_broker.store import (
+    DeliveryHead,
     Job,
     JobSummary,
     LedgerEntry,
     Store,
     Turn,
-    deadline_missed,
     deadline_missed_by,
     utc_day,
 )
 from deferred_broker.tiers import NoTierFits, choose, estimate_tokens, find_tier
+from deferred_broker.tool_policy import check_tool_bounds, check_tools, redact_tool_credentials
+from deferred_broker.webhooks import WebhookQueue
 
 ProviderName = Literal["openai", "google", "fake"]
 IDEMPOTENCY_KEY_MAX = 255
@@ -53,7 +63,15 @@ CANCEL_CALL_LIMIT_SECONDS = 30.0
 LIST_LIMIT_DEFAULT = 50
 LIST_LIMIT_MAX = 200
 MAX_TOOLS = 128
+# Job detail shows the latest turns and deliveries only, so its size and the work to
+# build it do not grow with a job's history; the rest is paged from
+# GET /jobs/{id}/turns and GET /jobs/{id}/deliveries.
+JOB_VIEW_TURNS = 20
+JOB_VIEW_DELIVERIES = 20
+PAGE_LIMIT_DEFAULT = 20
+PAGE_LIMIT_MAX = 50
 
+log = get_logger(__name__)
 public = APIRouter()
 router = APIRouter(dependencies=[Depends(check_bearer)])
 
@@ -99,6 +117,10 @@ class ToolResultIn(BaseModel):
 class ContinueJob(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # The seq of the job's latest turn as the caller saw it, in any state. A continue
+    # whose after_turn is not the latest turn any more (another continue came first, or
+    # the last attempt failed) gets 409, so one decision of the caller starts one turn.
+    after_turn: int = Field(ge=1)
     input: str | None = Field(default=None, min_length=1, max_length=1_000_000)
     tool_results: list[ToolResultIn] = Field(default_factory=list, max_length=128)
     max_output_tokens: int | None = Field(default=None, ge=1)
@@ -184,8 +206,8 @@ def _max_output(settings: Settings, requested: int | None) -> int:
     return cap if requested is None else min(requested, cap)
 
 
-def _encode_cursor(job: Job) -> str:
-    raw = json.dumps([job.created_at, job.id], separators=(",", ":")).encode()
+def _encode_cursor(created_at: float, item_id: str) -> str:
+    raw = json.dumps([created_at, item_id], separators=(",", ":")).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
@@ -223,17 +245,33 @@ def _parse_states(values: list[str] | None) -> list[JobState]:
 
 def turn_view(job: Job, turn: Turn, prices: PriceTable) -> dict[str, Any]:
     cost: dict[str, Any] | None = None
+    billing: str | None = None
     if turn.usage is not None:
         at = turn.finished_at or turn.updated_at
         cost = prices.cost(job.provider, job.model, job.tier, turn.usage, at).as_dict()
+        if turn.finished_at is not None:
+            # How the savings ledger counts this turn; see pricing.billing_class.
+            billing = billing_class(
+                job.provider,
+                job.tier,
+                turn.usage_basis,
+                turn.vendor_tier,
+                discounted=prices.discounted(job.provider, job.tier),
+            )
     return {
         "seq": turn.seq,
         "vendor_id": turn.vendor_id,
         "state": turn.state.value,
         "vendor_status": turn.vendor_status,
+        # The service tier the vendor says it used, as the vendor names it.
+        "vendor_tier": turn.vendor_tier,
         "output_text": turn.output_text,
+        # The model's refusal explanation (OpenAI refusal content), kept apart from output.
+        "refusal": turn.refusal,
         "tool_calls": [asdict(c) for c in turn.tool_calls],
         "usage": asdict(turn.usage) if turn.usage is not None else None,
+        "usage_basis": turn.usage_basis,
+        "billing": billing,
         "cost": cost,
         "error": turn.error,
         "overdue": turn.overdue,
@@ -244,44 +282,70 @@ def turn_view(job: Job, turn: Turn, prices: PriceTable) -> dict[str, Any]:
     }
 
 
+def _worst_case_finish(prices: PriceTable, job: Job) -> str | None:
+    """The finish bound, or None when the job's tier has no vendor completion target.
+
+    The column is NOT NULL, so a best-effort job stores its submission time; the
+    tier catalogue decides at read time, which also covers jobs from before 1.3.
+    """
+    tier = find_tier(prices, job.provider, job.tier)
+    if tier is None or tier.best_effort:
+        return None
+    return iso(job.worst_case_finish)
+
+
+def delivery_view(d: DeliveryHead) -> dict[str, Any]:
+    return {
+        "id": d.id,
+        "event_type": d.event_type,
+        "state": d.state,
+        "attempts": d.attempts,
+        "last_status": d.last_status,
+        "last_error": d.last_error,
+        "delivered_at": iso(d.delivered_at),
+    }
+
+
 def job_view(store: Store, prices: PriceTable, job: Job, now: float) -> dict[str, Any]:
-    turns = store.turns_for_job(job.id)
-    deliveries = store.deliveries_for_job(job.id) if job.webhook_url else []
+    """Job detail with the latest JOB_VIEW_TURNS turns and JOB_VIEW_DELIVERIES deliveries.
+
+    ``turn_count`` and ``webhook.delivery_count`` give the totals; flags over all turns
+    (overdue, deadline_missed) are computed in SQL, not from the shown turns.
+    """
+    stats = store.turn_stats(job.id)
+    turns = store.recent_turns(job.id, JOB_VIEW_TURNS)
+    deliveries = (
+        store.delivery_heads(job.id, JOB_VIEW_DELIVERIES, latest=True) if job.webhook_url else []
+    )
     return {
         "id": job.id,
         "provider": job.provider,
         "model": job.model,
         "tier": job.tier,
         "state": job.state.value,
-        "overdue": bool(turns and turns[-1].overdue),
-        "deadline_missed": deadline_missed(job, turns, now),
+        "overdue": stats.overdue,
+        "deadline_missed": deadline_missed_by(job, stats.last_finished_at, now),
         "decision": job.decision_reason,
         "estimated": job.estimate,
         "deadline": iso(job.deadline),
-        "worst_case_finish": iso(job.worst_case_finish),
+        "worst_case_finish": _worst_case_finish(prices, job),
         "turns_expected": job.turns_expected,
         "max_output_tokens": job.max_output_tokens,
         "metadata": job.metadata,
-        "tools": job.tools,
+        # Rows stored by 1.2.0 may still hold credentials the submit check now refuses.
+        "tools": redact_tool_credentials(job.tools),
         "vendor_options": job.vendor_options,
         "created_at": iso(job.created_at),
         "updated_at": iso(job.updated_at),
         "last_error": job.last_error,
+        # The latest turns, oldest first; GET /jobs/{id}/turns pages through all of them.
         "turns": [turn_view(job, t, prices) for t in turns],
+        "turn_count": stats.count,
         "webhook": {
             "url": job.webhook_url,
-            "deliveries": [
-                {
-                    "id": d.id,
-                    "event_type": d.event_type,
-                    "state": d.state,
-                    "attempts": d.attempts,
-                    "last_status": d.last_status,
-                    "last_error": d.last_error,
-                    "delivered_at": iso(d.delivered_at),
-                }
-                for d in deliveries
-            ],
+            # The latest deliveries, oldest first; GET /jobs/{id}/deliveries pages them all.
+            "deliveries": [delivery_view(d) for d in deliveries],
+            "delivery_count": store.delivery_count(job.id),
         }
         if job.webhook_url
         else None,
@@ -402,12 +466,30 @@ async def submit_job(
     if deadline is None and body.tier is None:
         raise HTTPException(422, "set deadline, deadline_hours or tier")
 
+    # Before anything is stored: declarations nested too deep could be stored but never
+    # serialised again (job detail would fail for good), and every turn resends them.
+    bounds_problem = check_tool_bounds(body.tools, body.vendor_options)
+    if bounds_problem is not None:
+        raise HTTPException(422, bounds_problem)
+    # Before anything is stored: a credential in a tool declaration would be kept and
+    # shown in job detail. The message names paths only, never a value.
+    tool_problem = check_tools(body.tools)
+    if tool_problem is not None:
+        raise HTTPException(422, tool_problem)
+
     if body.webhook_url is not None:
-        if settings.webhook_secret is None:
-            raise HTTPException(422, "webhook_url needs BROKER_WEBHOOK_SECRET on the broker")
+        if not settings.webhook_endpoints:
+            raise HTTPException(422, "webhook_url needs BROKER_WEBHOOK_ENDPOINTS on the broker")
         resolver: Resolver = request.app.state.resolver
         try:
-            await validate_url(body.webhook_url, settings, resolver)
+            target = check_shape(body.webhook_url, settings)
+            # Before DNS: an unregistered host costs no lookup.
+            if endpoint_for(body.webhook_url, settings.webhook_endpoints) is None:
+                raise WebhookURLError("it matches no endpoint in BROKER_WEBHOOK_ENDPOINTS")
+            await vet_host(target.host, target.port, resolver, settings.webhook_allow_private)
+        except (ResolveBusy, ResolveTimeout) as exc:
+            # Both are transient on the broker's side, not a fault of the URL.
+            raise HTTPException(503, str(exc), headers={"Retry-After": "5"}) from exc
         except WebhookURLError as exc:
             raise HTTPException(422, f"webhook_url rejected: {exc}") from exc
 
@@ -456,7 +538,9 @@ async def submit_job(
         created_at=now,
         updated_at=now,
         deadline=deadline,
-        worst_case_finish=now + decision.planned_hours * 3600,
+        # A best-effort tier has no bound; the NOT NULL column then holds the submission
+        # time and job_view shows null (see _worst_case_finish).
+        worst_case_finish=now + (decision.planned_hours or 0.0) * 3600,
         turns_expected=body.turns_expected,
         max_output_tokens=max_output,
         instructions=body.instructions,
@@ -494,7 +578,17 @@ async def submit_job(
         handle = await _vendor_create(provider.submit(turn_request))
     except ProviderError as exc:
         failed_at = _clock(request)
+        if exc.vendor_id is not None:
+            # The vendor accepted the turn under this id; only its answer could not be
+            # read. Failing the job would leave a billable vendor job untracked, so the
+            # id is kept and the poller reads the status from the vendor.
+            with store.transaction():
+                store.update_turn(turn.id, state=JobState.QUEUED, updated_at=failed_at)
+                store.set_job_state(job_id, JobState.QUEUED, failed_at)
+                _start_unparsed_turn(request, turn, exc.vendor_id, exc.message)
+            return job_view(store, prices, _load_job(store, job_id), _clock(request))
         error = sanitise(exc.message)
+        webhooks: WebhookQueue = request.app.state.webhooks
         with store.transaction():
             store.update_turn(
                 turn.id,
@@ -503,11 +597,14 @@ async def submit_job(
                 finished_at=failed_at,
                 updated_at=failed_at,
             )
-            store.set_job_state(job_id, JobState.FAILED, failed_at, error)
+            failed = store.set_job_state(job_id, JobState.FAILED, failed_at, error)
             if _definite_refusal(exc):
                 # The vendor started nothing, so a retry with the same key may submit
                 # again. The failed job stays on record without the key.
                 store.release_idempotency_key(job_id)
+            # The job is final from here: its job.failed event commits with it, built
+            # by the same code as every other final state.
+            webhooks.enqueue(failed, JobState.FAILED, None)
         raise _vendor_http_error(exc) from exc
 
     with store.transaction():
@@ -534,6 +631,25 @@ def _start_turn(
         fresh = store.get_turn(turn.id)
         assert fresh is not None
         poller.apply(fresh, status)
+
+
+def _start_unparsed_turn(request: Request, turn: Turn, vendor_id: str, message: str) -> None:
+    """Record the vendor id of a create answer that could not be parsed, and poll it now.
+
+    The turn is already ``queued``. The first poll is due at once, because the broker
+    knows nothing about the turn's state; the job's ``last_error`` says why. Callers
+    run this inside ``store.transaction()``.
+    """
+    store: Store = request.app.state.store
+    now = _clock(request)
+    note = sanitise(
+        f"{message}; the broker keeps the vendor id and reads the status from the vendor"
+    )
+    with store.transaction():
+        store.update_turn(
+            turn.id, vendor_id=vendor_id, next_poll_at=now, poll_attempts=0, updated_at=now
+        )
+        store.set_job_error(turn.job_id, note, now)
 
 
 @router.get("/jobs")
@@ -567,7 +683,7 @@ async def list_jobs(
     now = _clock(request)
     return {
         "jobs": [job_summary(r, now) for r in page],
-        "next_cursor": _encode_cursor(page[-1].job) if more else None,
+        "next_cursor": _encode_cursor(page[-1].job.created_at, page[-1].job.id) if more else None,
     }
 
 
@@ -575,6 +691,50 @@ async def list_jobs(
 async def get_job(job_id: str, request: Request) -> dict[str, Any]:
     _, store, _, prices = _state(request)
     return job_view(store, prices, _load_job(store, job_id), _clock(request))
+
+
+@router.get("/jobs/{job_id}/turns")
+async def list_turns(
+    job_id: str,
+    request: Request,
+    after_seq: int = Query(default=0, ge=0),
+    limit: int = Query(default=PAGE_LIMIT_DEFAULT, ge=1, le=PAGE_LIMIT_MAX),
+) -> dict[str, Any]:
+    """Turns with a seq above ``after_seq``, oldest first, in the job detail's shape.
+
+    ``next_after_seq`` is the value for the next page, ``null`` on the last page.
+    """
+    _, store, _, prices = _state(request)
+    job = _load_job(store, job_id)
+    rows = store.turns_after(job_id, after_seq, limit + 1)
+    page, more = rows[:limit], len(rows) > limit
+    return {
+        "turns": [turn_view(job, t, prices) for t in page],
+        "next_after_seq": page[-1].seq if more else None,
+    }
+
+
+@router.get("/jobs/{job_id}/deliveries")
+async def list_deliveries(
+    job_id: str,
+    request: Request,
+    limit: int = Query(default=PAGE_LIMIT_DEFAULT, ge=1, le=PAGE_LIMIT_MAX),
+    cursor: str | None = Query(default=None, max_length=512),
+) -> dict[str, Any]:
+    """Webhook deliveries of the job, oldest first, as job detail shows them.
+
+    ``next_cursor`` is opaque; pass it as ``cursor`` for the next page, ``null`` on
+    the last page.
+    """
+    store: Store = request.app.state.store
+    _load_job(store, job_id)
+    after = _decode_cursor(cursor) if cursor is not None else None
+    rows = store.delivery_heads(job_id, limit + 1, after=after)
+    page, more = rows[:limit], len(rows) > limit
+    return {
+        "deliveries": [delivery_view(d) for d in page],
+        "next_cursor": _encode_cursor(page[-1].created_at, page[-1].id) if more else None,
+    }
 
 
 @router.post("/jobs/{job_id}/cancel")
@@ -624,19 +784,186 @@ async def _cancel(job_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/jobs/{job_id}/continue", status_code=202)
-async def continue_job(job_id: str, body: ContinueJob, request: Request) -> dict[str, Any]:
+async def continue_job(
+    job_id: str,
+    body: ContinueJob,
+    request: Request,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    if idempotency_key is not None and not 1 <= len(idempotency_key) <= IDEMPOTENCY_KEY_MAX:
+        raise HTTPException(422, f"Idempotency-Key must be 1 to {IDEMPOTENCY_KEY_MAX} chars")
     _load_job(request.app.state.store, job_id)
-    # Serialised per job: a second continue waits, then sees the new state and gets 409.
+    # Serialised per job: a second continue waits for the first. With the same
+    # Idempotency-Key it then answers with the first one's result; otherwise its
+    # after_turn is no longer the latest turn and it gets 409.
     async with _locks(request).hold(job_id):
-        return await _continue(job_id, body, request)
+        return await _continue(job_id, body, request, response, idempotency_key)
 
 
-async def _continue(job_id: str, body: ContinueJob, request: Request) -> dict[str, Any]:
+def _continue_digest(body: ContinueJob) -> str:
+    """SHA-256 of the validated request, so a replay can be told from a new request."""
+    canonical = json.dumps(body.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _replay_continue(
+    store: Store,
+    prices: PriceTable,
+    job: Job,
+    reserved: Turn,
+    last: Turn,
+    digest: str,
+    response: Response,
+    now: float,
+) -> dict[str, Any]:
+    """Answer a /continue whose Idempotency-Key already reserved a turn; no vendor call."""
+    if reserved.request_hash != digest:
+        raise HTTPException(
+            422,
+            f"this Idempotency-Key was used for turn {reserved.seq} of this job with a "
+            "different after_turn or body; send a new key for a new continuation",
+        )
+    if reserved.vendor_id is None:
+        # Answering 200 here would show the job in its earlier state, as if this
+        # continuation had worked; say what happened to it instead. No vendor id only
+        # means the broker recorded none: unless the vendor refused the turn, it may
+        # have started and billed it, so the answer must not say it did not.
+        refused = (reserved.error or "").startswith(_refused_note_start(reserved.seq))
+        outcome = (
+            "which the vendor refused, so it started nothing"
+            if refused
+            else f"which ended {reserved.state.value} without a vendor id the broker could "
+            "record; the vendor may have started and billed it"
+        )
+        raise HTTPException(
+            409,
+            f"the continuation with this Idempotency-Key is turn {reserved.seq}, {outcome} "
+            f"({reserved.error or 'no detail'}); nothing was sent again. To continue, "
+            f"send after_turn {last.seq} with a new Idempotency-Key",
+        )
+    response.status_code = 200
+    return job_view(store, prices, job, now)
+
+
+def _refused_note_start(seq: int) -> str:
+    # The stored error of a refused follow-up starts with this; _replay_continue reads it.
+    return f"the vendor refused turn {seq}, so it started nothing"
+
+
+def _failed_followup_note(seq: int, refused: bool) -> str:
+    if refused:
+        return f"{_refused_note_start(seq)}; to continue, send after_turn {seq}"
+    return (
+        f"the outcome of turn {seq} is unknown: the vendor may have started and billed it, "
+        "but the broker does not track it; check the vendor console, and to continue "
+        f"anyway send after_turn {seq}"
+    )
+
+
+def _resume_max_output(settings: Settings, job: Job, previous: Turn, requested: int | None) -> int:
+    """The max_output_tokens of a Google resume of ``requires_continuation``.
+
+    Google asks for a max_output_tokens higher than the tokens generated so far (the
+    Deferred tier page cited in providers/google.py). The count is read from the
+    previous turn's usage as output plus thinking tokens: the rule does not say whether
+    thinking counts, and counting it never sends a value the rule refuses. Without
+    usage the count is unknown, and the previous turn's max_output_tokens, which bounds
+    what it generated, takes its place. Without ``requested`` the broker doubles the
+    previous turn's value within the cap, as before. The check applies to a requested
+    value too.
+    """
+    cap = settings.max_output_tokens
+    before = previous.max_output_tokens or job.max_output_tokens or cap
+    usage = previous.usage
+    generated = None if usage is None else usage.output_tokens + usage.thinking_tokens
+    if generated is None:
+        floor = before
+        basis = (
+            f"the previous turn's max_output_tokens {before}, because the vendor reported "
+            "no token count for that turn"
+        )
+    else:
+        floor = generated
+        basis = f"the {generated} tokens the previous turn generated (output plus thinking)"
+    if requested is not None:
+        if requested <= floor:
+            raise_cap = (
+                f", which needs a higher BROKER_MAX_OUTPUT_TOKENS (now {cap})"
+                if floor + 1 > cap
+                else ""
+            )
+            raise HTTPException(
+                422,
+                f"cannot resume with max_output_tokens {requested}: Google needs a value "
+                f"higher than {basis}; send at least {floor + 1}{raise_cap}",
+            )
+        return requested
+    value = min(cap, before * 2)
+    if value <= floor:
+        raise HTTPException(
+            409,
+            f"cannot resume: Google needs a max_output_tokens higher than {basis}, and the "
+            f"cap set by BROKER_MAX_OUTPUT_TOKENS is {cap}; raise BROKER_MAX_OUTPUT_TOKENS",
+        )
+    if generated is None:
+        log.info(
+            "resume without a token count for the previous turn: doubled its max_output_tokens",
+            extra={"job_id": job.id, "max_output_tokens": value},
+        )
+    return value
+
+
+async def _continue(
+    job_id: str,
+    body: ContinueJob,
+    request: Request,
+    response: Response,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
     settings, store, providers, prices = _state(request)
     job = _load_job(store, job_id)
+    digest = _continue_digest(body)
+    # From here to the reservation below there is no await, so under the job's lock
+    # the checks and the insert see the same job.
+    # The retention purge skips every job whose lock is held or waited for
+    # (JobLocks.is_busy), and continue_job counts as a user of the lock from before it
+    # waits, so the purge on the event loop cannot remove this job while the request runs.
+    # A purge outside that guard (Store.purge_finished called directly, or a second
+    # process on the same database, which is not supported) still could; then the caller
+    # gets the 404 of a purged job rather than a 500.
+    last = store.latest_turn(job_id)
+    if last is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    if idempotency_key is not None:
+        reserved = store.turn_by_idempotency_key(job_id, idempotency_key)
+        if reserved is not None:
+            return _replay_continue(
+                store, prices, job, reserved, last, digest, response, _clock(request)
+            )
+    if body.after_turn != last.seq:
+        raise HTTPException(
+            409,
+            f"after_turn {body.after_turn} is not the latest turn of this job: the latest "
+            f"is turn {last.seq} ({last.state.value}); read the job, and send after_turn "
+            f"{last.seq} to continue after it",
+        )
+    # The vendor chains on the newest turn it accepted; a failed attempt has no vendor id.
     previous = store.latest_vendor_turn(job_id)
     if job.state not in CONTINUABLE or previous is None or previous.vendor_id is None:
         raise HTTPException(409, f"cannot continue a job in state {job.state.value}")
+    if job.tools_redacted:
+        # Follow-ups resend the stored tools. After the version 7 sweep they lack the
+        # removed credentials or carry the REDACTED placeholder, which must never reach
+        # the vendor or a tool server as if it were a credential. Checked before the
+        # reservation, so nothing is recorded or sent.
+        raise HTTPException(
+            409,
+            "cannot continue this job: the broker rewrote its stored tool declarations when "
+            "it upgraded the database (it removed credentials, or declarations nested too "
+            "deep to keep), so a follow-up would not send the declarations the job started "
+            "with; submit a new job",
+        )
     provider = providers.get(job.provider)
     tier = find_tier(prices, job.provider, job.tier)
     if provider is None or tier is None or not (provider.supports_followups and tier.followups):
@@ -654,20 +981,10 @@ async def _continue(job_id: str, body: ContinueJob, request: Request) -> dict[st
         raise HTTPException(409, "tool_results are accepted only in requires_action")
 
     _check_max_output(settings, body.max_output_tokens)
-    max_output = _max_output(settings, body.max_output_tokens or job.max_output_tokens)
-    if resume and body.max_output_tokens is None:
-        # The vendor asks for a max_output_tokens higher than the tokens generated so far:
-        # double the previous turn's value, within the cap.
-        cap = settings.max_output_tokens
-        before = previous.max_output_tokens or job.max_output_tokens or cap
-        if before >= cap:
-            raise HTTPException(
-                409,
-                f"cannot resume: the previous turn already used max_output_tokens {before}, "
-                f"the cap set by BROKER_MAX_OUTPUT_TOKENS ({cap}); a resume needs a higher "
-                "value, so raise BROKER_MAX_OUTPUT_TOKENS",
-            )
-        max_output = min(cap, before * 2)
+    if resume:
+        max_output = _resume_max_output(settings, job, previous, body.max_output_tokens)
+    else:
+        max_output = _max_output(settings, body.max_output_tokens or job.max_output_tokens)
 
     turn_request = TurnRequest(
         model=job.model,
@@ -683,42 +1000,56 @@ async def _continue(job_id: str, body: ContinueJob, request: Request) -> dict[st
         tools=tuple(job.tools or ()),
         vendor_options=dict(job.vendor_options or {}),
     )
-    # Recorded before the vendor call, as on POST /jobs: a stop during the call leaves a
-    # submitting turn, which the startup sweep marks failed with a note on the job.
-    # Between the vendor answer and the vendor_id write below there is no await.
-    # The retention purge skips every job whose lock is held or waited for
-    # (JobLocks.is_busy), and continue_job counts as a user of the lock from before it
-    # waits, so the purge on the event loop cannot remove this job while the request runs.
-    # A purge outside that guard (Store.purge_finished called directly, or a second
-    # process on the same database, which is not supported) still could; then the caller
-    # gets the 404 of a purged job rather than a 500.
-    last = store.latest_turn(job_id)
-    if last is None:
-        raise HTTPException(status_code=404, detail="job not found")
+    # The reservation, written in one transaction before the vendor call: the new turn
+    # in submitting with the caller's key, the turn it continues after and the request
+    # digest. A stop during the call leaves it, and the startup sweep marks it failed
+    # with a note on the job. Between the vendor answer and the vendor_id write below
+    # there is no await.
     try:
-        turn = store.insert_turn(
-            job_id,
-            last.seq + 1,
-            tier.target_hours,
-            _clock(request),
-            state=JobState.SUBMITTING,
-            max_output_tokens=max_output,
-        )
+        with store.transaction():
+            turn = store.insert_turn(
+                job_id,
+                last.seq + 1,
+                tier.target_hours,
+                _clock(request),
+                state=JobState.SUBMITTING,
+                max_output_tokens=max_output,
+                idempotency_key=idempotency_key,
+                after_seq=last.seq,
+                request_hash=digest,
+            )
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=404, detail="job not found") from None
     try:
         handle = await _vendor_create(provider.continue_(previous.vendor_id, turn_request))
     except ProviderError as exc:
-        # The job keeps its state and can be continued again; the attempt stays on record.
         failed_at = _clock(request)
-        store.update_turn(
-            turn.id,
-            state=JobState.FAILED,
-            error=sanitise(exc.message),
-            finished_at=failed_at,
-            updated_at=failed_at,
-        )
-        raise _vendor_http_error(exc) from exc
+        if exc.vendor_id is not None:
+            # Accepted under this id, answer unreadable: keep the id, poll for the status.
+            with store.transaction():
+                store.update_turn(turn.id, state=JobState.QUEUED, updated_at=failed_at)
+                store.set_job_state(job_id, JobState.QUEUED, failed_at)
+                _start_unparsed_turn(request, turn, exc.vendor_id, exc.message)
+            return job_view(store, prices, _load_job(store, job_id), _clock(request))
+        # The job keeps its state. The failed attempt stays on record as its latest turn,
+        # so a retry that still names the old after_turn gets 409: whether to continue
+        # after an attempt the vendor may have started is the caller's decision.
+        note = _failed_followup_note(turn.seq, _definite_refusal(exc))
+        error = sanitise(f"{note}; vendor answer: {exc.message}")
+        with store.transaction():
+            store.update_turn(
+                turn.id,
+                state=JobState.FAILED,
+                error=error,
+                finished_at=failed_at,
+                updated_at=failed_at,
+            )
+            # With the turn: the purge goes by the job's updated_at, so an old completed
+            # job cannot be purged with this fresh record right after the lock is free.
+            store.set_job_error(job_id, error, failed_at)
+        http_error = _vendor_http_error(exc)
+        http_error.detail = f"{http_error.detail}; {note}"
+        raise http_error from exc
 
     now = _clock(request)
     with store.transaction():
@@ -735,8 +1066,8 @@ async def savings(request: Request, since: AwareDatetime | None = None) -> dict[
     # The ledger keeps one row per UTC day, so ``since`` counts from the start of its day.
     counted_from = _day_start(start) if start is not None else None
     # One query and the sums in a worker thread, off the event loop.
-    totals = await asyncio.to_thread(
-        _savings_totals, store, utc_day(start) if start is not None else None
+    totals, unconfirmed = await asyncio.to_thread(
+        _savings_report, store, utc_day(start) if start is not None else None
     )
     return {
         "since": iso(start),
@@ -748,9 +1079,15 @@ async def savings(request: Request, since: AwareDatetime | None = None) -> dict[
             "List-price savings computed from vendor usage, the repository price table and "
             "the operator price file if one is loaded, not from invoices. Each turn's costs "
             "are frozen at the price in force when the turn finished. Unpriced turns are "
-            "counted but excluded from the money totals."
+            "counted but excluded from the money totals. Totals hold confirmed usage only: "
+            "from a terminal vendor response at the vendor tier the broker tier is priced "
+            "at. A tier without a discount (OpenAI soonest, Google standard) is confirmed "
+            "from a terminal response without checking the vendor tier: its savings are "
+            "zero either way. Other turns are listed under unconfirmed, with their money "
+            "apart; turns recorded before version 1.3 are counted as 1.2 counted them."
         ),
         "totals": totals,
+        "unconfirmed": unconfirmed,
     }
 
 
@@ -759,11 +1096,58 @@ def _day_start(ts: float) -> float:
     return datetime(moment.year, moment.month, moment.day, tzinfo=UTC).timestamp()
 
 
+def _savings_report(
+    store: Store, since_day: str | None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Confirmed totals and unconfirmed counts from one read of the ledger."""
+    entries = store.ledger_entries(since_day)
+    return _sum_confirmed(entries), _sum_unconfirmed(entries)
+
+
 def _savings_totals(store: Store, since_day: str | None) -> list[dict[str, Any]]:
     """Sum the savings ledger per provider and tier, over days and models."""
-    entries: list[LedgerEntry] = store.ledger_entries(since_day)
+    return _sum_confirmed(store.ledger_entries(since_day))
+
+
+def _sum_unconfirmed(entries: list[LedgerEntry]) -> list[dict[str, Any]]:
+    """Per provider and tier: turns kept out of the totals, and their money apart.
+
+    ``unconfirmed_turns``: usage from a nonterminal response (the turn ended without a
+    final one), from a failure with some billed work of unknown amount, or at a vendor
+    tier other than the one priced. Their costs are at the broker tier's prices and are
+    not savings. ``unbilled_turns``: outcomes the vendor documents as not billed.
+    """
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in entries:
+        if not entry.unconfirmed_turns and not entry.unbilled_turns:
+            continue
+        group = groups.setdefault(
+            (entry.provider, entry.tier),
+            {"unconfirmed": 0, "unbilled": 0, "standard": Decimal(0), "actual": Decimal(0)},
+        )
+        group["unconfirmed"] += entry.unconfirmed_turns
+        group["unbilled"] += entry.unbilled_turns
+        group["standard"] += entry.unconfirmed_standard_usd
+        group["actual"] += entry.unconfirmed_actual_usd
+    return [
+        {
+            "provider": provider_name,
+            "tier": tier_name,
+            "unconfirmed_turns": group["unconfirmed"],
+            "unbilled_turns": group["unbilled"],
+            "unconfirmed_standard_cost_usd": money(group["standard"]),
+            "unconfirmed_tier_cost_usd": money(group["actual"]),
+        }
+        for (provider_name, tier_name), group in sorted(groups.items())
+    ]
+
+
+def _sum_confirmed(entries: list[LedgerEntry]) -> list[dict[str, Any]]:
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for entry in entries:
+        if not entry.turns:
+            # A bucket that holds only unconfirmed or unbilled turns (version 6 on).
+            continue
         group = groups.setdefault(
             (entry.provider, entry.tier),
             {

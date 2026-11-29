@@ -211,7 +211,7 @@ async def test_continue_keeps_working_when_the_model_is_no_longer_allowed(
     async with running(settings, providers=providers, clock=clock) as (client, _):
         refused = await client.post("/jobs", json=body, headers=AUTH)
         assert refused.status_code == 422
-        result = {"tool_results": [{"call_id": "call_fake_1", "output": "42"}]}
+        result = {"after_turn": 1, "tool_results": [{"call_id": "call_fake_1", "output": "42"}]}
         response = await client.post(f"/jobs/{job['id']}/continue", json=result, headers=AUTH)
         assert response.status_code == 202, response.text
         assert response.json()["state"] == "queued"

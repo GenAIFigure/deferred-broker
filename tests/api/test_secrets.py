@@ -28,7 +28,7 @@ async def test_no_secret_in_logs_responses_or_database(make_settings, clock, tmp
         BROKER_DB_PATH=str(db_path),
         OPENAI_API_KEY=KEY,
         OPENAI_WEBHOOK_SECRET=INBOUND,
-        BROKER_WEBHOOK_SECRET=OUTBOUND,
+        BROKER_WEBHOOK_ENDPOINTS=json.dumps({"https://hooks.example.com": OUTBOUND}),
     )
     assert settings.openai_api_key is not None
     hook_requests: list[httpx.Request] = []
@@ -96,9 +96,10 @@ async def test_no_secret_in_logs_responses_or_database(make_settings, clock, tmp
         sent = [c.request for c in create.calls] + [c.request for c in fetch.calls]
         assert all(r.headers["authorization"] == f"Bearer {KEY}" for r in sent)
 
-    assert len(hook_requests) == 1
-    outbound = hook_requests[0]
-    wire = outbound.content.decode() + json.dumps(dict(outbound.headers))
+    # job.failed for the refused submit (its error text came from the vendor's echo of
+    # the key), then job.completed.
+    assert [json.loads(r.content)["type"] for r in hook_requests] == ["job.failed", "job.completed"]
+    wire = "".join(r.content.decode() + json.dumps(dict(r.headers)) for r in hook_requests)
 
     formatter = JsonFormatter()
     logs = "\n".join(formatter.format(r) for r in caplog.records)

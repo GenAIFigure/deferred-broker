@@ -113,7 +113,7 @@ async def test_unexpected_follow_up_error_fails_only_the_new_turn(make_settings,
             clock.advance(RUN_FOR / 2)
             await app.state.poller.run_once()
         url = f"/jobs/{job_id}/continue"
-        response = await client.post(url, json={"input": "more"}, headers=AUTH)
+        response = await client.post(url, json={"after_turn": 1, "input": "more"}, headers=AUTH)
         assert response.status_code == 502
         assert "RuntimeError" in response.text and SECRET_TEXT not in response.text
         view = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()

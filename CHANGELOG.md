@@ -1,5 +1,74 @@
 # Changelog
 
+## 1.3.0 (unreleased)
+
+Read "Upgrading from 1.2" at the end of this section before you deploy: the webhook configuration, the `/continue` body and the database schema change, and the schema change is one-way.
+
+Security
+
+- Outbound webhooks are signed per endpoint, as Standard Webhooks requires. `BROKER_WEBHOOK_ENDPOINTS` registers each receiver as a URL prefix with its own `whsec_` keys (1 to 4 per endpoint, 24 to 64 bytes each, at most 64 endpoints, no key listed twice). Every listed key signs each delivery, so a key can be rotated without downtime. One receiver can no longer forge deliveries that another accepts.
+- Tool declarations that carry credentials are refused with `422` at `POST /jobs`: credential-named fields (`authorization`, `headers`, `key`, `token`, `api_key`, names ending in `token`, `secret`, `password`, `apikey`, `accesskey`, `subscriptionkey` and similar), URLs with userinfo or a credential query or fragment parameter (`key`, `sig`, `jwt`, `X-Goog-Signature`, `X-Amz-Signature`, names ending in `signature` and similar), any string value that is such a URL, and `Bearer ...` values. The message names paths such as `tools[0].authorization`, never a value. Function schemas (`parameters`, `input_schema`, `parametersJsonSchema` and other spellings) are not inspected. Job detail never returns such fields, also for jobs stored by earlier versions, and schema migration 7 removes them from the database.
+- Webhook URLs and endpoint prefixes with dot segments (also `%2e%2e`), a percent-encoded slash or backslash (`%2F`, `%5C`, any case) in the path, or a literal backslash anywhere get `422` at submit and stop startup in the registry. Such a URL never matches an endpoint.
+- IPv6 site-local addresses (`fec0::/10`) are refused as webhook targets, as literals, in DNS answers and at connect. `BROKER_WEBHOOK_ALLOW_PRIVATE=true` lifts this like other private space.
+- Webhook deliveries never store or send cookies, so a cookie set by one receiver cannot reach a later callback.
+- A request body must arrive within `BROKER_BODY_READ_TIMEOUT_SECONDS` (default 30) or the broker answers `408` and drops what it buffered. `GET` and `HEAD /health` never read a body; other methods on `/health` and `/webhooks/openai` get `405` before any read.
+- The submit-time DNS lookup of a webhook host has a total deadline (`BROKER_WEBHOOK_DNS_TIMEOUT_SECONDS`, default 5) and a cap on lookups in flight (`BROKER_WEBHOOK_DNS_CONCURRENCY`, default 8). A lookup past the deadline and a full set of lookup slots both answer `503` with `Retry-After: 5`.
+- Optional Host allowlist, `BROKER_TRUSTED_HOSTS`: another Host gets `400` before auth, except on `GET` and `HEAD /health`. Trailing-slash redirects are off, so no `Location` header is built from the Host.
+- The container image starts uvicorn with `--limit-concurrency 256` and `--timeout-keep-alive 5`: at 256 open connections or requests in progress, uvicorn answers further requests with `503` without running the app.
+- Vendor answers are read up to `BROKER_VENDOR_MAX_RESPONSE_BYTES` (default 16 MiB) after content decoding and are not buffered or parsed beyond it. Tool declarations are bounded to 64 nesting levels each and 262,144 bytes in total, `vendor_options` to 64 levels.
+- A delivery older than `BROKER_WEBHOOK_MAX_AGE_SECONDS` is failed before it is signed or sent, also after downtime.
+- An inbound `webhook-timestamp` must be 1 to 12 ASCII digits; anything else gets the ordinary `400` instead of a `500`.
+- Reproducible builds: the build backend is pinned (`hatchling==1.33.0`) with its build dependencies in `[tool.uv] build-constraint-dependencies` and recorded in `uv.lock`. CI pins uv 0.13.0 with a required checksum and runs every step with `--locked`; the image build uses `uv sync --locked`.
+- Startup errors quote an endpoint prefix as scheme, host, port and path only, never its userinfo or query.
+
+Changed (breaking)
+
+- `BROKER_WEBHOOK_SECRET` is refused: when it is set, startup fails with a message that names `BROKER_WEBHOOK_ENDPOINTS`. A `webhook_url` needs a registered endpoint: without a registry it gets `422` naming `BROKER_WEBHOOK_ENDPOINTS`, and a URL that matches no endpoint gets `422` without a DNS lookup. Endpoint keys must be `whsec_` values; raw secrets are not accepted there.
+- `POST /jobs/{id}/continue` requires `after_turn`, the `seq` of the job's latest turn as the caller last saw it, in any state. Missing or below 1 gets `422`; a value that is not the latest turn gets `409`, so a second concurrent continue gets `409` and one decision of the caller starts one vendor turn.
+- A failed follow-up stays the job's latest turn. To continue after it, send `after_turn` with that failed turn's `seq`; the vendor call still chains on the last turn the vendor accepted.
+- `GET /jobs/{id}`, and every response that returns the job view, holds at most the latest 20 turns and the latest 20 webhook deliveries, oldest first. `turn_count` and `webhook.delivery_count` give the totals; the new paged endpoints return the rest.
+- `/savings` `totals` counts confirmed usage only, plus turns recorded before 1.3, counted as 1.2 counted them. Turns whose usage is not confirmed are listed in the new top-level `unconfirmed` list with their money apart.
+- Tiers without a vendor completion target (OpenAI `soonest`, Google `standard`) are best effort: `worst_case_finish` is `null` for their jobs, 1.2 jobs included, the `decision` says best effort, and their turns are never flagged `overdue` nor counted in `/health` `poller.overdue`. A 1.2 overdue flag on such a running turn is cleared on its next poll.
+- `/health` serves `GET` and `HEAD` only (`405` with `Allow: GET, HEAD` otherwise); `/webhooks/openai` serves `POST` only (`405` with `Allow: POST`). `/jobs/` is `404` instead of a `307` to `/jobs`.
+- `POST /webhooks/openai` answers a repeated `webhook-id` with `200 {"status": "duplicate"}` and schedules nothing; an event for a finished turn answers `{"status": "ignored"}` instead of `{"status": "scheduled"}`.
+- A vendor create answer with a usable id but unreadable other fields gives `202` with the job and turn `queued` and the id kept, instead of `502` and a failed job.
+- A Google resume checks `max_output_tokens` against the tokens the previous turn generated (output plus thinking tokens from its usage), not against the previous turn's maximum. An explicit value at or below that count gets `422` "send at least N".
+
+Added
+
+- Environment variables `BROKER_WEBHOOK_ENDPOINTS`, `BROKER_WEBHOOK_DNS_TIMEOUT_SECONDS` (default 5, greater than 0 to 60), `BROKER_WEBHOOK_DNS_CONCURRENCY` (8, 1 to 64), `BROKER_BODY_READ_TIMEOUT_SECONDS` (30, greater than 0 to 600), `BROKER_TRUSTED_HOSTS` (unset) and `BROKER_VENDOR_MAX_RESPONSE_BYTES` (16777216, 65536 to 268435456).
+- `GET /jobs/{id}/turns?after_seq=&limit=` and `GET /jobs/{id}/deliveries?cursor=&limit=` (limit 1 to 50, default 20).
+- Optional `Idempotency-Key` on `/continue`, unique per job: a repeat with the same key and body answers `200` with the current job view and makes no vendor call.
+- Turn fields `vendor_tier`, `refusal`, `usage_basis` and `billing`.
+- `HEAD /health`.
+- Price file keys `long_context_cache_write_30m_usd_per_mtok` and `long_context_cache_write_12h_usd_per_mtok`.
+- Verified inbound `webhook-id` values are kept for 660 s (at most 10,000), so a vendor retry or a replay schedules nothing.
+
+Fixed
+
+- Two overlapping `/continue` calls could start two billed vendor turns.
+- The built-in price table had only short-context rates for `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra` and `gpt-6-luna`. They now use their long-context rates above 272,000 input tokens, for all token classes of the request, in estimates, `auto` decisions and the ledger. The `gpt-6.1-terra` and `gpt-6-luna` 12 h cache-write rates (2.50 and 0.25) are added.
+- A long-context rate of `"0"` fell back to the base rate; now only `null` or a missing rate does.
+- The ledger counted a turn as billed at the requested tier whatever the vendor reported. The OpenAI adapter now keeps the returned `service_tier`, usage from a nonterminal response or before a local polling failure is not confirmed, and a Google failure without model steps counts as unbilled. Tiers without a discount are confirmed from final usage without a vendor tier check, as 1.2 counted them.
+- A tier without a completion target was planned as zero hours, so `worst_case_finish` equalled the submission time.
+- `job.failed` was not sent for a job whose initial create failed, nor for a job failed by the startup sweep. It is now written once, in the transaction that fails the job.
+- A vendor id from a create answer that did not parse was lost, so a possibly billed turn was never polled.
+- A failed follow-up left the job's old `updated_at`, so the next retention sweep could delete the fresh record. A busy or interrupted WAL checkpoint after a purge was not retried; a pending checkpoint is now recorded and every sweep retries it, with a warning while another connection blocks it.
+- An inbound OpenAI event for a job held by a cancel waited up to 30 seconds for the job's lock; it is now answered at once and the poll is requested without the lock.
+- A Google resume after a turn that used the cap but generated fewer tokens was refused with `409`.
+- A completed OpenAI refusal lost its explanation; it is kept in the turn's `refusal`.
+- `GET /jobs` read every job's tools and other large columns; it now reads only the summary columns. A tool declaration nested a few hundred levels deep could be stored and started but never read again.
+- The live tests passed on an incomplete turn; they now require a completed turn with the answer, the expected vendor tier and priced usage.
+
+Upgrading from 1.2
+
+- Back up the database file before the first start of 1.3. Schema migrations 5, 6 and 7 run automatically at startup and are one-way: there is no down-migration, so to return to 1.2, restore the backup.
+- Webhooks: unset `BROKER_WEBHOOK_SECRET` and set `BROKER_WEBHOOK_ENDPOINTS`, for example `{"https://hooks.example.com/broker": "whsec_..."}`. A `whsec_` secret of 24 to 64 bytes moves over as it is. A raw (non-`whsec_`) secret becomes `whsec_` plus the base64 of its UTF-8 bytes, which is the same HMAC key, so the receiver keeps verifying unchanged: `echo "whsec_$(printf '%s' "$OLD_SECRET" | openssl base64 -A)"`. A secret under 24 bytes must be rotated: generate a new key with `echo "whsec_$(openssl rand -base64 32)"` and give it to the receiver. Every receiver gets its own key; where several receivers shared the old secret, at most one of them keeps it.
+- `/continue`: send `after_turn` with the `seq` of the latest turn from the job view (`turns[-1].seq`). Optionally send an `Idempotency-Key`, so a retry after a lost answer cannot start a second turn.
+- Tools: a submit with credentials in a tool declaration now gets `422`. On the first start, migration 7 rewrites tool declarations stored by earlier versions: credential fields are removed, URL credentials and `Bearer` values become `REDACTED`, and declarations nested deeper than 64 levels are dropped. Copies outside the database files (backups, snapshots) still hold the old values, so rotate any credential that was ever sent in a tool declaration and treat older backups as holding it. A job whose declarations were rewritten cannot be continued (`409`); submit a new job.
+- Job detail: clients that read every turn or delivery from `GET /jobs/{id}` must page with `GET /jobs/{id}/turns` and `GET /jobs/{id}/deliveries` once a job has more than 20. `turns[-1]` is still the latest turn.
+- `/savings`: `totals` holds confirmed usage only; read the new `unconfirmed` list for turns kept out of the totals. Ledger rows written by 1.2 keep their values.
+
 ## 1.2.0 (unreleased)
 
 Added

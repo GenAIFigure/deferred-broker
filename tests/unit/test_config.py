@@ -1,9 +1,14 @@
+import base64
+import json
+
 import pytest
 from pydantic import ValidationError
 
 from deferred_broker.config import Settings
 
 TOKEN = "x" * 32
+OUT_1 = "whsec_" + base64.b64encode(b"outbound-key-one-0123456789").decode()
+OUT_2 = "whsec_" + base64.b64encode(b"outbound-key-two-0123456789").decode()
 
 
 def test_defaults_and_env_names():
@@ -65,10 +70,10 @@ def test_secret_values_lists_every_secret():
             "OPENAI_API_KEY": "sk-1",
             "OPENAI_WEBHOOK_SECRET": "whsec_c2VjcmV0",
             "GOOGLE_ACCESS_TOKEN": "ya29.y",
-            "BROKER_WEBHOOK_SECRET": "z",
+            "BROKER_WEBHOOK_ENDPOINTS": json.dumps({"https://h.example.com": [OUT_1, OUT_2]}),
         }
     )
-    assert set(s.secret_values()) == {TOKEN, "sk-1", "whsec_c2VjcmV0", "ya29.y", "z"}
+    assert set(s.secret_values()) == {TOKEN, "sk-1", "whsec_c2VjcmV0", "ya29.y", OUT_1, OUT_2}
 
 
 def test_build_providers_follows_configuration():

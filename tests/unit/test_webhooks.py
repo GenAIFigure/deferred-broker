@@ -18,6 +18,16 @@ from deferred_broker.store import Job, Store
 from deferred_broker.webhooks import WebhookQueue, secret_bytes, sign, verify
 
 SECRET = "whsec_" + base64.b64encode(b"0123456789abcdef0123456789abcdef").decode()
+SLOW_KEY = "whsec_" + base64.b64encode(b"slow-receiver-key-0123456789abcd").decode()
+FAST_KEY = "whsec_" + base64.b64encode(b"fast-receiver-key-0123456789abcd").decode()
+# One key per receiver (BROKER_WEBHOOK_ENDPOINTS replaced the shared BROKER_WEBHOOK_SECRET).
+ENDPOINTS = json.dumps(
+    {
+        "https://hooks.example.com": SECRET,
+        "https://slow.example.com": SLOW_KEY,
+        "https://fast.example.com": FAST_KEY,
+    }
+)
 BODY = b'{"type":"job.completed","job_id":"job_1"}'
 NOW = 1_800_000_000
 
@@ -90,7 +100,7 @@ class Capture:
 
 
 def hook_settings(make_settings, **env):
-    return make_settings(BROKER_WEBHOOK_SECRET=SECRET, **env)
+    return make_settings(BROKER_WEBHOOK_ENDPOINTS=ENDPOINTS, **env)
 
 
 async def finished_job(client, app, clock, model="fake-ok"):

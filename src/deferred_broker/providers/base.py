@@ -55,6 +55,13 @@ class TurnStatus:
     error: str | None = None
     tool_calls: tuple[ToolCall, ...] = ()
     continuation_token: str | None = None
+    # The service tier the vendor names on its response, as the vendor writes it.
+    vendor_tier: str | None = None
+    # A refusal explanation from the model, kept apart from output_text.
+    refusal: str | None = None
+    # The adapter's own statement on billing of a final status (pricing.USAGE_UNBILLED or
+    # USAGE_PARTIAL). None: the poller records usage of a final status as billed.
+    usage_basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +92,13 @@ class ProviderError(Exception):
     ``status_code`` is the vendor HTTP status when there was one.
     ``outcome_unknown`` is true when a create request may have reached the
     vendor (timeout after send); such a request is never retried.
+    ``vendor_id`` is set when a create answer carried a usable id but the rest of it
+    could not be read: the vendor accepted the turn, only its first status is unknown,
+    so the caller records the id and retrieves the status instead of failing the turn.
+    ``oversized`` is true when the vendor's answer was larger than
+    BROKER_VENDOR_MAX_RESPONSE_BYTES: asking again gives the same result until the
+    operator raises the limit, so the poller keeps the turn instead of counting it
+    towards failing it.
     """
 
     def __init__(
@@ -93,11 +107,15 @@ class ProviderError(Exception):
         *,
         status_code: int | None = None,
         outcome_unknown: bool = False,
+        vendor_id: str | None = None,
+        oversized: bool = False,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.outcome_unknown = outcome_unknown
+        self.vendor_id = vendor_id
+        self.oversized = oversized
 
 
 def handle_from_create(
@@ -106,8 +124,10 @@ def handle_from_create(
     """Turn a 2xx create answer into a handle.
 
     The vendor answered, so it may have started a billed turn. An answer without an
-    id, or one that cannot be parsed, is reported as outcome unknown instead of
-    leaving the turn in ``submitting``.
+    id is reported as outcome unknown instead of leaving the turn in ``submitting``.
+    An answer with an id whose other fields cannot be parsed raises ``ProviderError``
+    with ``vendor_id`` set (and ``outcome_unknown``, for a caller that ignores the id),
+    so the id is kept and the turn can be retrieved.
     """
     vendor_id = data.get("id")
     if not isinstance(vendor_id, str) or not vendor_id:
@@ -120,8 +140,9 @@ def handle_from_create(
     except Exception as exc:
         raise ProviderError(
             f"create answer for vendor id {vendor_id} could not be parsed "
-            f"({type(exc).__name__}); outcome unknown, check the vendor console",
+            f"({type(exc).__name__}); the vendor accepted the turn, its status is unknown",
             outcome_unknown=True,
+            vendor_id=vendor_id,
         ) from exc
     return TurnHandle(vendor_id, status)
 

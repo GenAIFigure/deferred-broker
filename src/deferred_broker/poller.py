@@ -28,9 +28,10 @@ from dataclasses import dataclass
 
 from deferred_broker.config import Settings
 from deferred_broker.logging import get_logger, sanitise
+from deferred_broker.pricing import USAGE_FINAL, USAGE_INTERIM
 from deferred_broker.providers.base import Provider, ProviderError, TurnStatus
 from deferred_broker.states import TURN_DONE, JobState, can_transition
-from deferred_broker.store import Store, Turn
+from deferred_broker.store import Job, Store, Turn
 from deferred_broker.webhooks import WebhookQueue, capped_growth
 
 log = get_logger(__name__)
@@ -50,7 +51,7 @@ SUBMIT_UNKNOWN = "submit outcome unknown; check the vendor console"
 FOLLOWUP_UNKNOWN = (
     "a follow-up turn was being created when the broker stopped; the vendor may have "
     "started and billed it, but the broker does not track it; check the vendor console "
-    "before you continue again"
+    "before you continue again, with after_turn set to the seq of that failed turn"
 )
 
 
@@ -139,6 +140,10 @@ class Poller:
         self.locks = JobLocks()
         self._in_flight: set[int] = set()  # turns with a fetch in progress
         self._repoll: set[int] = set()  # turns poked while their fetch was in flight
+        # Turns an inbound event asked to poll while their job's lock was busy (a cancel or
+        # a follow-up create in flight): the lock holder may reschedule the turn, so the
+        # dispatcher asks again once the lock is free (``_apply_pokes``).
+        self._poked: set[int] = set()
         # One poll task per turn, started by the dispatcher or run_once. A turn id in
         # here is never started again until its task has finished.
         self._tasks: dict[int, asyncio.Task[None]] = {}
@@ -166,22 +171,49 @@ class Poller:
         when = self._clock() + self.delay(attempts, turn.target_hours, provider.time_scale)
         self._store.update_turn(turn.id, next_poll_at=when, poll_attempts=attempts)
 
-    async def poke(self, turn: Turn) -> None:
-        """Poll this turn now (inbound webhook). Payload content is never trusted."""
-        # A finished turn needs nothing; answer at once instead of waiting for the job's
-        # lock, which a follow-up create or a cancel may hold.
+    def request_poll(self, turn: Turn) -> bool:
+        """Ask for a fetch of this turn now (inbound webhook); never waits for the job's lock.
+
+        Payload content is never trusted: the fetch reads the state from the vendor. The
+        request is stored as ``next_poll_at = now``, so a restart still polls the turn
+        first, and requests coalesce: several before the fetch make one fetch. It does
+        not wait for the job's lock, which a cancel or a follow-up create may hold for up
+        to its own time limit, so an inbound delivery is acknowledged at once. Returns
+        False when the turn is finished or gone.
+        """
         current = self._store.get_turn(turn.id)
         if current is None or current.state in TURN_DONE:
-            return
-        async with self.locks.hold(turn.job_id):
-            fresh = self._store.get_turn(turn.id)
-            if fresh is None or fresh.state in TURN_DONE:
-                return
-            if fresh.id in self._in_flight:
-                # The fetch in flight may have left the vendor before this event.
-                self._repoll.add(fresh.id)
-            self._store.update_turn(fresh.id, next_poll_at=self._clock())
+            return False
+        if current.id in self._in_flight:
+            # The fetch in flight may have left the vendor before this event.
+            self._repoll.add(current.id)
+        if self.locks.is_busy(current.job_id):
+            self._poked.add(current.id)
+        self._store.update_turn(current.id, next_poll_at=self._clock())
         self._wake.set()
+        return True
+
+    async def poke(self, turn: Turn) -> None:
+        """``request_poll`` for callers that await it; returns at once."""
+        self.request_poll(turn)
+
+    def _apply_pokes(self) -> None:
+        """Ask again for the polls requested while the job's lock was busy, once it is free."""
+        if not self._poked:
+            return
+        now = self._clock()
+        for turn_id in sorted(self._poked):
+            turn = self._store.get_turn(turn_id)
+            if turn is None or turn.state in TURN_DONE:
+                self._poked.discard(turn_id)
+                continue
+            if self.locks.is_busy(turn.job_id):
+                continue  # still busy: try on the next scan
+            self._poked.discard(turn_id)
+            if turn_id in self._in_flight:
+                self._repoll.add(turn_id)
+            elif turn.next_poll_at is None or turn.next_poll_at > now:
+                self._store.update_turn(turn_id, next_poll_at=now)
 
     def fail_stale_submits(self) -> int:
         """Fail every job and turn still in ``submitting``. Call at startup only.
@@ -189,9 +221,16 @@ class Poller:
         One process owns the database, so at startup a row in ``submitting``
         lost its vendor create to a stop, whatever its age. While running, a
         submit in flight is in ``submitting`` too, so this never runs per scan.
+        A job failed here gets its ``job.failed`` webhook in the same transaction.
         """
         now = self._clock()
-        count = self._store.fail_stale_submitting(now, SUBMIT_UNKNOWN, FOLLOWUP_UNKNOWN)
+
+        def failed(job: Job) -> None:
+            self._webhooks.enqueue(job, JobState.FAILED, None)
+
+        count = self._store.fail_stale_submitting(
+            now, SUBMIT_UNKNOWN, FOLLOWUP_UNKNOWN, on_job_failed=failed
+        )
         if count:
             log.warning("jobs left in submitting marked failed", extra={"jobs": count})
         return count
@@ -214,6 +253,10 @@ class Poller:
         return len(fixed)
 
     def _overdue(self, turn: Turn, provider: Provider | None, running: bool, now: float) -> bool:
+        if turn.target_hours <= 0:
+            # A best-effort tier (no vendor completion target, stored as 0 h): nothing to
+            # be overdue against. Only the caller's own deadline counts (deadline_missed).
+            return False
         scale = provider.time_scale if provider is not None else 1.0
         overdue_at = (
             turn.submitted_at
@@ -244,15 +287,24 @@ class Poller:
             return
 
         done = status.state in TURN_DONE
+        # Usage provenance: only a terminal vendor response confirms the billed usage,
+        # unless the adapter knows better (Google failures). Recorded with the usage, so
+        # a later local failure of the turn leaves interim usage marked as interim.
+        basis: str | None = None
+        if status.usage is not None:
+            basis = (status.usage_basis or USAGE_FINAL) if done else USAGE_INTERIM
         # Turn, job state, webhook and reschedule commit together or not at all.
         with self._store.transaction():
             self._store.update_turn(
                 turn.id,
                 state=status.state,
                 vendor_status=status.vendor_status,
+                vendor_tier=status.vendor_tier,
                 output_text=status.output_text,
+                refusal=status.refusal,
                 tool_calls=list(status.tool_calls),
                 usage=status.usage,
+                usage_basis=basis,
                 error=status.error,
                 continuation_token=status.continuation_token,
                 finished_at=now if done else None,
@@ -359,13 +411,17 @@ class Poller:
         """Count a failed fetch, show it on the job, and fail the turn when it keeps failing.
 
         The turn fails after ``poll_max_not_found`` vendor 404 answers in a row, or
-        after ``poll_max_fetch_failures`` failed fetches in a row of any kind.
+        after ``poll_max_fetch_failures`` failed fetches in a row of any other kind. An
+        answer over BROKER_VENDOR_MAX_RESPONSE_BYTES is not counted: it is the same on
+        every fetch until the operator raises the limit, and the vendor still holds the
+        turn, so the turn stays polled at the backoff rate and is read once it fits.
         """
         settings = self._settings
         now = self._clock()
         text = exc.message if isinstance(exc, ProviderError) else f"{type(exc).__name__}: {exc}"
         not_found = isinstance(exc, ProviderError) and exc.status_code == 404
-        failures = turn.fetch_failures + 1
+        oversized = isinstance(exc, ProviderError) and exc.oversized
+        failures = turn.fetch_failures + (0 if oversized else 1)
         streak = turn.not_found_streak + 1 if not_found else 0
         log.warning(
             "fetch failed",
@@ -385,6 +441,9 @@ class Poller:
             )
         with self._store.transaction():
             if reason is not None:
+                # The broker ends the turn, not the vendor: usage kept from an earlier
+                # nonterminal response is interim, also on a turn from before 1.3 that
+                # has no usage_basis yet, so the ledger never counts it as confirmed.
                 self._store.update_turn(
                     turn.id,
                     state=JobState.FAILED,
@@ -394,6 +453,7 @@ class Poller:
                     fetch_failures=failures,
                     not_found_streak=streak,
                     updated_at=now,
+                    usage_basis=None if turn.usage is None else USAGE_INTERIM,
                 )
                 job = self._store.set_job_state(turn.job_id, JobState.FAILED, now, reason)
                 self._webhooks.enqueue(job, JobState.FAILED, None)
@@ -405,7 +465,11 @@ class Poller:
                 overdue=self._overdue(turn, provider, True, now),
                 updated_at=now,
             )
-            shown = sanitise(f"{text} ({failures} consecutive fetch failure(s), still polling)")
+            shown = sanitise(
+                f"{text} (still polling)"
+                if oversized
+                else f"{text} ({failures} consecutive fetch failure(s), still polling)"
+            )
             self._store.set_job_error(turn.job_id, shown, now)
             self.schedule(turn, provider, attempts=turn.poll_attempts + 1)
 
@@ -470,6 +534,7 @@ class Poller:
         exclusion hold here too. Each turn due at the start is polled at most once,
         up to ``poll_concurrency * 4`` turns. Returns the number of turns polled.
         """
+        self._apply_pokes()
         now = self._clock()
         budget = self._settings.poll_concurrency * 4
         seen: set[int] = set()
@@ -517,6 +582,7 @@ class Poller:
                 self._wake.clear()
                 timeout = self._settings.poll_scan_seconds
                 try:
+                    self._apply_pokes()
                     self._start_due(self._clock(), self._free_slots())
                     # All slots busy is a completed scan too: the dispatcher is alive.
                     self._last_scan_at = self._clock()

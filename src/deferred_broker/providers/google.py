@@ -40,6 +40,7 @@ import httpx
 from pydantic import SecretStr
 
 from deferred_broker.logging import get_logger, sanitise
+from deferred_broker.pricing import USAGE_PARTIAL, USAGE_UNBILLED
 from deferred_broker.providers import http
 from deferred_broker.providers.base import (
     ProviderError,
@@ -183,9 +184,12 @@ def parse_interaction(data: dict[str, Any]) -> TurnStatus:
 
     texts: list[str] = []
     calls: list[ToolCall] = []
+    worked = False  # the interaction shows a model output or call step
     for step in data.get("steps") or []:
         if not isinstance(step, dict):
             continue
+        if step.get("type") in ("model_output", "function_call"):
+            worked = True
         if step.get("type") == "model_output":
             for part in step.get("content") or []:
                 if isinstance(part, dict) and part.get("type") == "text":
@@ -202,6 +206,16 @@ def parse_interaction(data: dict[str, Any]) -> TurnStatus:
 
     # Unverified: where the continuation token sits on a requires_continuation interaction.
     token = data.get("continuation_token")
+    # Deferred billing (checked 2026-11-29): "Single-call turns that end as failed ...
+    # aren't billed", while in a multi-step tool loop "completed model calls before a
+    # failure are billed, but the failed call isn't". The response does not say how many
+    # calls ran. Unverified: a failed interaction without model output or call steps is
+    # read as a single failed call (unbilled); with such steps some billed work ran
+    # before the failure and its amount is unknown (partial).
+    basis: str | None = None
+    if state is JobState.FAILED:
+        basis = USAGE_PARTIAL if worked else USAGE_UNBILLED
+    tier = data.get("service_tier")
     return TurnStatus(
         state=state,
         vendor_status=status,
@@ -210,6 +224,8 @@ def parse_interaction(data: dict[str, Any]) -> TurnStatus:
         error=sanitise(_error_text(data)),
         tool_calls=tuple(calls),
         continuation_token=str(token) if token else None,
+        vendor_tier=tier if isinstance(tier, str) and tier else None,
+        usage_basis=basis,
     )
 
 
@@ -274,12 +290,14 @@ class GoogleProvider:
         *,
         base_url: str = DEFAULT_BASE_URL,
         client: httpx.AsyncClient | None = None,
+        max_response_bytes: int = http.DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         # base_url is a constructor argument for tests only, never read from the environment.
         project = quote(project_id, safe="")
         self._root = f"{base_url.rstrip('/')}/projects/{project}/locations/global/interactions"
         self._tokens = tokens
         self._client = client or http.new_client()
+        self._max_bytes = max_response_bytes
 
     async def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {await self._tokens.token()}"}
@@ -292,22 +310,32 @@ class GoogleProvider:
 
     async def submit(self, request: TurnRequest) -> TurnHandle:
         data = await http.create(
-            self._client, self._root, build_body(request), await self._headers()
+            self._client,
+            self._root,
+            build_body(request),
+            await self._headers(),
+            max_bytes=self._max_bytes,
         )
         return handle_from_create(data, parse_interaction)
 
     async def continue_(self, previous_vendor_id: str, request: TurnRequest) -> TurnHandle:
         body = build_body(request, previous_interaction_id=previous_vendor_id)
-        data = await http.create(self._client, self._root, body, await self._headers())
+        data = await http.create(
+            self._client, self._root, body, await self._headers(), max_bytes=self._max_bytes
+        )
         return handle_from_create(data, parse_interaction)
 
     async def fetch(self, vendor_id: str) -> TurnStatus:
-        data = await http.get(self._client, self._url(vendor_id), await self._headers())
+        data = await http.get(
+            self._client, self._url(vendor_id), await self._headers(), max_bytes=self._max_bytes
+        )
         return parse_interaction(data)
 
     async def cancel(self, vendor_id: str) -> TurnStatus:
         url = self._url(vendor_id, "/cancel")
-        data = await http.post(self._client, url, await self._headers(), "cancel")
+        data = await http.post(
+            self._client, url, await self._headers(), "cancel", max_bytes=self._max_bytes
+        )
         return parse_interaction(data)
 
     async def aclose(self) -> None:

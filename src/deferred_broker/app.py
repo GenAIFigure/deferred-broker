@@ -17,7 +17,7 @@ from fastapi import FastAPI
 
 from deferred_broker import api, inbound
 from deferred_broker.config import Settings
-from deferred_broker.guard import RequestGuard
+from deferred_broker.guard import RequestGuard, TrustedHosts
 from deferred_broker.logging import get_logger, register_secrets, setup_logging
 from deferred_broker.poller import Poller
 from deferred_broker.pricing import PriceTable
@@ -26,7 +26,7 @@ from deferred_broker.providers.fake import FakeProvider
 from deferred_broker.providers.google import AdcToken, GoogleProvider, StaticToken, TokenSource
 from deferred_broker.providers.openai import OpenAIProvider
 from deferred_broker.retention import Retention
-from deferred_broker.ssrf import Resolver, system_resolver, vetted_client
+from deferred_broker.ssrf import Resolver, SubmitResolver, system_resolver, vetted_client
 from deferred_broker.store import Store
 from deferred_broker.webhooks import WebhookQueue
 
@@ -38,14 +38,20 @@ def build_providers(settings: Settings) -> dict[str, Provider]:
     if settings.fake_enabled:
         providers["fake"] = FakeProvider(speed=settings.fake_speed)
     if settings.openai_api_key is not None:
-        providers["openai"] = OpenAIProvider(settings.openai_api_key)
+        providers["openai"] = OpenAIProvider(
+            settings.openai_api_key, max_response_bytes=settings.vendor_max_response_bytes
+        )
     if settings.google_enabled and settings.google_project_id is not None:
         tokens: TokenSource = (
             StaticToken(settings.google_access_token)
             if settings.google_access_token is not None
             else AdcToken()
         )
-        providers["google"] = GoogleProvider(settings.google_project_id, tokens)
+        providers["google"] = GoogleProvider(
+            settings.google_project_id,
+            tokens,
+            max_response_bytes=settings.vendor_max_response_bytes,
+        )
     return providers
 
 
@@ -93,13 +99,23 @@ def create_app(
         app.state.poller = poller
         app.state.webhooks = webhooks
         app.state.retention = retention
-        app.state.resolver = resolver
+        # Submit-time lookups are bounded; deliveries resolve again at connect time
+        # inside their own total limit (BROKER_WEBHOOK_TIMEOUT_SECONDS).
+        app.state.resolver = SubmitResolver(
+            resolver, settings.webhook_dns_timeout_seconds, settings.webhook_dns_concurrency
+        )
         app.state.clock = clock
         # One process owns the database, so a job still in submitting lost its submit.
         poller.fail_stale_submits()
         # A stop between a turn write and its job write (older versions) is repaired here.
         poller.reconcile()
-        log.info("broker started", extra={"providers": sorted(active)})
+        log.info(
+            "broker started",
+            extra={
+                "providers": sorted(active),
+                "webhook_endpoints": len(settings.webhook_endpoints),
+            },
+        )
         tasks: list[asyncio.Task[None]] = []
         if background:
             tasks = [
@@ -126,13 +142,20 @@ def create_app(
 
     app = FastAPI(
         title="deferred-broker",
-        version="1.2.0",
+        version="1.3.0",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
         openapi_url="/openapi.json",
+        # A slash redirect builds an absolute Location from the request's Host header,
+        # which the client controls. No route needs one.
+        redirect_slashes=False,
     )
     app.add_middleware(RequestGuard, settings=settings)
+    if settings.trusted_hosts is not None:
+        # Added last, so it runs first: a foreign Host gets 400 before anything else,
+        # except on GET and HEAD /health (see guard.TrustedHosts).
+        app.add_middleware(TrustedHosts, allowed_hosts=list(settings.trusted_hosts))
     app.include_router(api.public)
     app.include_router(api.router)
     app.include_router(inbound.router)

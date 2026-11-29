@@ -19,6 +19,68 @@ PRICE_UNKNOWN = "price unknown"
 # Token classes of PriceTable.cost; tier rows name the ones their discount applies to.
 TOKEN_CLASSES = ("input", "cached_input", "cache_write", "output", "thinking", "tool_use")
 
+# Where a turn's stored usage came from (turns.usage_basis).
+USAGE_FINAL = "final"  # a terminal vendor response that the vendor bills
+USAGE_INTERIM = "interim"  # a nonterminal response; the turn ended without a final one
+USAGE_UNBILLED = "unbilled"  # the vendor documents the outcome as not billed
+USAGE_PARTIAL = "partial"  # some billed work before a failure; the billed amount is unknown
+
+# How the savings ledger counts a finished turn with usage.
+CONFIRMED = "confirmed"
+UNCONFIRMED = "unconfirmed"
+UNBILLED = "unbilled"
+LEGACY = "legacy"  # recorded before 1.3, without provenance; counted as 1.2 counted it
+
+# The service tier a vendor response must name for the broker tier's price to hold.
+# OpenAI: the broker sends service_tier "default" (Standard) on every request, windows
+# require Standard, and the response names the tier actually used, which "may be
+# different" (Responses create reference, checked 2026-11-29). Google: Deferred
+# responses carry service_tier "deferred" (Deferred tier page samples, checked
+# 2026-11-29). Unverified: what a Google Standard response names. Tiers without a
+# discount (OpenAI soonest, Google standard, fake soonest and standard) are not checked
+# against this table at all; see billing_class. Fake: the fake names its own tier.
+EXPECTED_VENDOR_TIER: dict[tuple[str, str], str] = {
+    ("openai", "soonest"): "default",
+    ("openai", "2h"): "default",
+    ("openai", "8h"): "default",
+    ("google", "deferred"): "deferred",
+    **{("fake", t): t for t in ("soonest", "2h", "8h", "standard", "deferred")},
+}
+
+
+def billing_class(
+    provider: str,
+    tier: str,
+    usage_basis: str | None,
+    vendor_tier: str | None,
+    *,
+    discounted: bool = True,
+) -> str:
+    """CONFIRMED, UNCONFIRMED, UNBILLED or LEGACY for a finished turn with usage.
+
+    Confirmed needs usage from a terminal vendor response and, on a discounted tier, a
+    vendor tier equal to the one the broker tier is priced at. A different or missing
+    vendor tier is not repriced at some other tier: the table has no rates for it, so
+    the turn is unconfirmed.
+
+    ``discounted`` is False for a tier whose cost equals the Standard cost
+    (``PriceTable.discounted``). Its savings are zero whatever tier the vendor names,
+    so the vendor tier is not checked and final usage is confirmed: its jobs, turns
+    and tokens stay in the totals although no vendor tier value is documented for it.
+    """
+    if usage_basis is None:
+        return LEGACY
+    if usage_basis == USAGE_UNBILLED:
+        return UNBILLED
+    if usage_basis != USAGE_FINAL:
+        return UNCONFIRMED
+    if not discounted:
+        return CONFIRMED
+    expected = EXPECTED_VENDOR_TIER.get((provider, tier))
+    if expected is None or vendor_tier != expected:
+        return UNCONFIRMED
+    return CONFIRMED
+
 
 @dataclass(frozen=True)
 class ModelPrice:
@@ -39,6 +101,9 @@ class ModelPrice:
     checked_on: str
     # "repository": prices.json; "operator": the BROKER_PRICE_FILE that replaced it.
     origin: Literal["repository", "operator"] = "repository"
+    # Cache-write rates for a request over long_context_threshold. None: the base rate.
+    long_context_cache_write_30m: Decimal | None = None
+    long_context_cache_write_12h: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +151,11 @@ class Cost:
             "savings_pct": pct(self.savings_pct),
             "note": self.note,
         }
+
+
+def _override[T](rate: Decimal | None, base: T) -> Decimal | T:
+    """A long-context rate when one is set, zero included; otherwise the base rate."""
+    return base if rate is None else rate
 
 
 def money(value: Decimal | None) -> str | None:
@@ -176,6 +246,15 @@ class PriceTable:
         entry = self.tiers.get((provider, tier))
         return entry.discount if entry is not None else Decimal(0)
 
+    def discounted(self, provider: str, tier: str) -> bool:
+        """False only for a listed tier whose cost always equals the Standard cost.
+
+        That is a zero discount or a discount that applies to no token class. A tier
+        the table does not list counts as discounted, so it keeps the strict check.
+        """
+        entry = self.tiers.get((provider, tier))
+        return entry is None or (entry.discount != 0 and bool(entry.applies_to))
+
     def cost(self, provider: str, model: str, tier: str, usage: Usage, at: float) -> Cost:
         price = self.model_price(provider, model, at)
         tier_price = self.tiers.get((provider, tier))
@@ -183,12 +262,19 @@ class PriceTable:
             return Cost(None, None, PRICE_UNKNOWN)
 
         input_rate, cached_rate, output_rate = price.input, price.cached_input, price.output
+        write_30m, write_12h = price.cache_write_30m, price.cache_write_12h
         threshold = price.long_context_threshold
         if threshold is not None and usage.input_tokens > threshold:
-            # Unverified: the long-context threshold is compared with the turn's input tokens.
-            input_rate = price.long_context_input or input_rate
-            cached_rate = price.long_context_cached_input or cached_rate
-            output_rate = price.long_context_output or output_rate
+            # The long-context rates apply to the whole request: the OpenAI model pages
+            # (checked 2026-11-29) say so for "more than 272K input tokens".
+            # Unverified: the threshold is compared with the turn's total input tokens,
+            # cached tokens included.
+            # A long-context rate of 0 is a price; only a missing one (None) falls back.
+            input_rate = _override(price.long_context_input, input_rate)
+            cached_rate = _override(price.long_context_cached_input, cached_rate)
+            output_rate = _override(price.long_context_output, output_rate)
+            write_30m = _override(price.long_context_cache_write_30m, write_30m)
+            write_12h = _override(price.long_context_cache_write_12h, write_12h)
 
         # Unverified: cached and cache-write tokens are subsets of input tokens.
         uncached = max(
@@ -201,8 +287,8 @@ class PriceTable:
         lines: list[tuple[str, int, Decimal | None]] = [
             ("input", uncached, input_rate),
             ("cached_input", usage.cached_input_tokens, cached_rate),
-            ("cache_write", usage.cache_write_30m_tokens, price.cache_write_30m),
-            ("cache_write", usage.cache_write_12h_tokens, price.cache_write_12h),
+            ("cache_write", usage.cache_write_30m_tokens, write_30m),
+            ("cache_write", usage.cache_write_12h_tokens, write_12h),
             ("output", usage.output_tokens, output_rate),
             # Unverified: thinking tokens are billed at the output rate.
             ("thinking", usage.thinking_tokens, output_rate),
@@ -211,7 +297,11 @@ class PriceTable:
             # as discounted and the Agent Platform pricing page has no tool-use token rate.
             ("tool_use", usage.tool_use_tokens, input_rate),
         ]
-        # Discount scope comes from prices.json `applies_to`.
+        # Discount scope comes from prices.json `applies_to`. The discount applies to the
+        # rate chosen above, long-context rates included: OpenAI states window rates as
+        # "30% below Standard" and "40% below Standard", Google Deferred as a 50% discount
+        # on Standard pay-as-you-go rates, and neither page excludes long-context requests
+        # (both checked 2026-11-29).
         # Unverified: OpenAI 2h/8h discounts on cached input and cache writes; not applied.
         standard = Decimal(0)
         tiered = Decimal(0)

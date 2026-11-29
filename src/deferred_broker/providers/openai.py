@@ -104,14 +104,20 @@ def parse_response(data: dict[str, Any]) -> TurnStatus:
         state = JobState.IN_PROGRESS
 
     texts: list[str] = []
+    refusals: list[str] = []
     calls: list[ToolCall] = []
     for item in data.get("output") or []:
         if not isinstance(item, dict):
             continue
         if item.get("type") == "message":
+            # Message content is ResponseOutputText or ResponseOutputRefusal
+            # ({"type": "refusal", "refusal": "..."}), Responses create reference,
+            # checked 2026-11-29.
             for part in item.get("content") or []:
                 if isinstance(part, dict) and part.get("type") == "output_text":
                     texts.append(str(part.get("text", "")))
+                elif isinstance(part, dict) and part.get("type") == "refusal":
+                    refusals.append(str(part.get("refusal", "")))
         elif item.get("type") == "function_call":
             calls.append(
                 ToolCall(
@@ -131,6 +137,9 @@ def parse_response(data: dict[str, Any]) -> TurnStatus:
     if error is None and isinstance(details, dict) and details.get("reason"):
         error = f"incomplete: {details['reason']}"
 
+    # The response names the tier that served it, which "may be different from the
+    # value set in the parameter" (Responses create reference, checked 2026-11-29).
+    tier = data.get("service_tier")
     return TurnStatus(
         state=state,
         vendor_status=status,
@@ -138,6 +147,8 @@ def parse_response(data: dict[str, Any]) -> TurnStatus:
         usage=parse_usage(data.get("usage")),
         error=sanitise(error),
         tool_calls=tuple(calls),
+        vendor_tier=tier if isinstance(tier, str) and tier else None,
+        refusal="".join(refusals) if refusals else None,
     )
 
 
@@ -194,11 +205,13 @@ class OpenAIProvider:
         *,
         base_url: str = DEFAULT_BASE_URL,
         client: httpx.AsyncClient | None = None,
+        max_response_bytes: int = http.DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         # base_url is a constructor argument for tests only, never read from the environment.
         self._key = api_key
         self._base = base_url.rstrip("/")
         self._client = client or http.new_client()
+        self._max_bytes = max_response_bytes
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._key.get_secret_value()}"}
@@ -208,18 +221,31 @@ class OpenAIProvider:
 
     async def submit(self, request: TurnRequest) -> TurnHandle:
         data = await http.create(
-            self._client, f"{self._base}/responses", build_body(request), self._headers()
+            self._client,
+            f"{self._base}/responses",
+            build_body(request),
+            self._headers(),
+            max_bytes=self._max_bytes,
         )
         return handle_from_create(data, parse_response)
 
     async def continue_(self, previous_vendor_id: str, request: TurnRequest) -> TurnHandle:
         body = build_body(request, previous_response_id=previous_vendor_id)
-        data = await http.create(self._client, f"{self._base}/responses", body, self._headers())
+        data = await http.create(
+            self._client,
+            f"{self._base}/responses",
+            body,
+            self._headers(),
+            max_bytes=self._max_bytes,
+        )
         return handle_from_create(data, parse_response)
 
     async def fetch(self, vendor_id: str) -> TurnStatus:
         data = await http.get(
-            self._client, f"{self._base}/responses/{quote(vendor_id, safe='')}", self._headers()
+            self._client,
+            f"{self._base}/responses/{quote(vendor_id, safe='')}",
+            self._headers(),
+            max_bytes=self._max_bytes,
         )
         return parse_response(data)
 
@@ -227,7 +253,9 @@ class OpenAIProvider:
         # Unverified: which statuses can be cancelled; the broker forwards only for
         # queued and in_progress and maps a vendor 4xx to 409.
         url = f"{self._base}/responses/{quote(vendor_id, safe='')}/cancel"
-        data = await http.post(self._client, url, self._headers(), "cancel")
+        data = await http.post(
+            self._client, url, self._headers(), "cancel", max_bytes=self._max_bytes
+        )
         return parse_response(data)
 
     async def aclose(self) -> None:

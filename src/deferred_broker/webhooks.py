@@ -5,6 +5,12 @@ Signature (https://github.com/standard-webhooks/standard-webhooks):
 A secret with the ``whsec_`` prefix is base64-decoded after the prefix;
 any other secret is used as raw UTF-8 bytes.
 
+Each receiver has its own keys (``BROKER_WEBHOOK_ENDPOINTS``), looked up from the
+job's ``webhook_url`` when the delivery is sent. Every key of the endpoint signs,
+space-separated, so a receiver can rotate. A delivery whose URL no longer matches a
+registered endpoint, or that is older than ``BROKER_WEBHOOK_MAX_AGE_SECONDS``, is
+given up without being signed or sent.
+
 Each delivery, DNS lookup and connect included, is bounded as a whole by
 ``BROKER_WEBHOOK_TIMEOUT_SECONDS``. Up to ``BROKER_WEBHOOK_CONCURRENCY``
 deliveries run at once, and the loop never waits for a running one, so a
@@ -23,6 +29,7 @@ import hmac
 import json
 import math
 import random
+import re
 import secrets
 import time
 from collections.abc import Callable
@@ -30,11 +37,11 @@ from datetime import UTC, datetime
 
 import httpx
 
-from deferred_broker.config import Settings, webhook_key
+from deferred_broker.config import ENDPOINTS_VAR, Settings, endpoint_for, webhook_key
 from deferred_broker.logging import get_logger, sanitise
 from deferred_broker.ssrf import WebhookURLError, check_shape
 from deferred_broker.states import JobState
-from deferred_broker.store import Delivery, Job, Store, deadline_missed
+from deferred_broker.store import Delivery, Job, Store, deadline_missed_by
 
 log = get_logger(__name__)
 
@@ -46,6 +53,12 @@ EVENT_STATES = {
     JobState.REQUIRES_ACTION,
     JobState.REQUIRES_CONTINUATION,
 }
+
+
+# Unix seconds as ASCII digits; 12 digits reach the year 33658. Python's int() also
+# takes signs, underscores, spaces and non-ASCII digits, and a long value overflows
+# the float subtraction below (an unauthenticated 500 before the signature check).
+_TIMESTAMP = re.compile(r"[0-9]{1,12}")
 
 
 def secret_bytes(secret: str) -> bytes:
@@ -90,10 +103,9 @@ def verify(
     header = headers.get("webhook-signature")
     if not msg_id or not stamp or not header:
         return False
-    try:
-        timestamp = int(stamp)
-    except ValueError:
+    if not _TIMESTAMP.fullmatch(stamp):
         return False
+    timestamp = int(stamp)
     if abs(now - timestamp) > tolerance:
         return False
     try:
@@ -142,7 +154,8 @@ class WebhookQueue:
         if job.webhook_url is None or state not in EVENT_STATES:
             return None
         now = self._clock()
-        turns = self._store.turns_for_job(job.id)
+        # Figures over all turns in one query, without loading the turns themselves.
+        stats = self._store.turn_stats(job.id)
         # Metadata is the caller's own string map, size-limited at submit.
         payload: dict[str, object] = {
             "type": f"job.{state.value}",
@@ -153,9 +166,9 @@ class WebhookQueue:
                 "provider": job.provider,
                 "model": job.model,
                 "tier": job.tier,
-                "turns": len(turns),
-                "overdue": bool(turns and turns[-1].overdue),
-                "deadline_missed": deadline_missed(job, turns, now),
+                "turns": stats.count,
+                "overdue": stats.overdue,
+                "deadline_missed": deadline_missed_by(job, stats.last_finished_at, now),
                 "error": job.last_error,
                 "metadata": job.metadata,
             },
@@ -194,12 +207,32 @@ class WebhookQueue:
         attempts = delivery.attempts + 1
         status: int | None = None
         error: str | None = None
-        if job is None or job.webhook_url is None or settings.webhook_secret is None:
-            error = "job, webhook_url or BROKER_WEBHOOK_SECRET missing"
+        # Checked before anything is signed or connected: after a downtime longer than
+        # the maximum age, an old event must not reach the receiver with a fresh signature.
+        if now - delivery.created_at >= settings.webhook_max_age_seconds:
+            self._give_up(
+                delivery,
+                now,
+                "older than BROKER_WEBHOOK_MAX_AGE_SECONDS "
+                f"({settings.webhook_max_age_seconds:g} s); not sent",
+            )
+            return
+        if job is None or job.webhook_url is None:
+            error = "job or webhook_url missing"
         else:
             limit = settings.webhook_timeout_seconds
             try:
                 check_shape(job.webhook_url, settings)
+                endpoint = endpoint_for(job.webhook_url, settings.webhook_endpoints)
+                if endpoint is None:
+                    # The operator removed the receiver: its key is gone, and so is the
+                    # permission to send there.
+                    self._give_up(
+                        delivery,
+                        now,
+                        f"webhook_url matches no endpoint in {ENDPOINTS_VAR}; not sent",
+                    )
+                    return
                 body = delivery.payload.encode()
                 timestamp = int(now)
                 # Signed inside the try: whatever fails here is one counted attempt.
@@ -208,8 +241,9 @@ class WebhookQueue:
                     "user-agent": "deferred-broker",
                     "webhook-id": delivery.id,
                     "webhook-timestamp": str(timestamp),
-                    "webhook-signature": sign(
-                        settings.webhook_secret.get_secret_value(), delivery.id, timestamp, body
+                    "webhook-signature": " ".join(
+                        sign(key.get_secret_value(), delivery.id, timestamp, body)
+                        for key in endpoint.keys
                     ),
                 }
                 request = self._client.build_request(
@@ -248,6 +282,19 @@ class WebhookQueue:
             )
             return
         self._record_failure(delivery, attempts, now, status, error)
+
+    def _give_up(self, delivery: Delivery, now: float, error: str) -> None:
+        """Fail a delivery for good without an attempt: nothing was signed or sent."""
+        log.warning("webhook delivery given up", extra={"delivery_id": delivery.id})
+        self._store.update_delivery(
+            delivery.id,
+            state="failed",
+            attempts=delivery.attempts,
+            next_attempt_at=now,
+            last_status=delivery.last_status,
+            last_error=error,
+            delivered_at=None,
+        )
 
     def _record_failure(
         self, delivery: Delivery, attempts: int, now: float, status: int | None, error: str

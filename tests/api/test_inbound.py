@@ -17,12 +17,14 @@ SECRET = "whsec_" + base64.b64encode(b"inbound-secret-bytes-0123456789").decode(
 RID = fixture("openai/get_completed.json")["id"]
 
 
-def signed(event: dict, ts: int, secret: str = SECRET) -> tuple[bytes, dict[str, str]]:
+def signed(
+    event: dict, ts: int, secret: str = SECRET, msg_id: str = "wh_test_1"
+) -> tuple[bytes, dict[str, str]]:
     body = json.dumps(event).encode()
     headers = {
-        "webhook-id": "wh_test_1",
+        "webhook-id": msg_id,
         "webhook-timestamp": str(ts),
-        "webhook-signature": sign(secret, "wh_test_1", ts, body),
+        "webhook-signature": sign(secret, msg_id, ts, body),
         "content-type": "application/json",
     }
     return body, headers
@@ -122,8 +124,9 @@ async def test_unknown_response_id_is_ignored(make_settings, clock):
         response = await client.post("/webhooks/openai", content=body, headers=headers)
         assert response.status_code == 200
         assert response.json() == {"status": "ignored"}
+        # A different delivery has its own webhook-id; the same id would be a duplicate.
         other, other_headers = signed(
-            {"type": "batch.completed", "data": {"id": "b"}}, int(clock())
+            {"type": "batch.completed", "data": {"id": "b"}}, int(clock()), msg_id="wh_test_2"
         )
         response = await client.post("/webhooks/openai", content=other, headers=other_headers)
         assert response.json() == {"status": "ignored"}
@@ -198,7 +201,7 @@ async def test_followups_send_the_continuation_id_only_if_the_first_turn_did(
             app.state.store.update_turn(turn.id, next_poll_at=clock())
             await app.state.poller.run_once()
             url = f"/jobs/{job['id']}/continue"
-            response = await client.post(url, json={"input": "more"}, headers=AUTH)
+            response = await client.post(url, json={"after_turn": 1, "input": "more"}, headers=AUTH)
             assert response.status_code == 202, response.text
             followup = json.loads(openai_mock.calls.last.request.content)
             assert "previous_response_id" in followup

@@ -51,6 +51,8 @@ _LONG_PRICES = (
     "long_context_input_usd_per_mtok",
     "long_context_cached_input_usd_per_mtok",
     "long_context_output_usd_per_mtok",
+    "long_context_cache_write_30m_usd_per_mtok",
+    "long_context_cache_write_12h_usd_per_mtok",
 )
 _ENTRY_REQUIRED = (
     "provider",
@@ -305,6 +307,7 @@ def model_entry(raw: Any, source: str, where: str, origin: Origin) -> Entry:
         raise PriceFileError(
             source, f"{where}.long_context_threshold", "must be null or a positive integer"
         )
+    # A missing or null long-context price falls back to the base rate; "0" is a price.
     long_prices = [_optional_price(obj, key, source, where) for key in _LONG_PRICES]
     if threshold is None and any(p is not None for p in long_prices):
         raise PriceFileError(
@@ -330,6 +333,8 @@ def model_entry(raw: Any, source: str, where: str, origin: Origin) -> Entry:
         long_context_input=long_prices[0],
         long_context_cached_input=long_prices[1],
         long_context_output=long_prices[2],
+        long_context_cache_write_30m=long_prices[3],
+        long_context_cache_write_12h=long_prices[4],
         effective_from=start,
         effective_until=until,
         source_url=_text(

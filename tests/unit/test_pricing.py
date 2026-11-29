@@ -34,16 +34,18 @@ def test_table_is_dated_and_complete():
 
 
 def test_openai_8h_discount_on_input_and_output():
+    # 1M input tokens is over the 272K threshold: long-context rates 16 and 60.
     cost = PRICES.cost("openai", "gpt-6.2-astra", "8h", Usage(input_tokens=M, output_tokens=M), NOV)
-    assert cost.standard_usd == Decimal("48")
-    assert cost.tier_usd == Decimal("28.8")
-    assert cost.savings_usd == Decimal("19.2")
+    assert cost.standard_usd == Decimal("76")
+    assert cost.tier_usd == Decimal("45.6")
+    assert cost.savings_usd == Decimal("30.4")
     assert cost.savings_pct == Decimal("40")
 
 
 def test_openai_soonest_has_no_savings():
+    # 1M input tokens is over the 272K threshold: the long-context input rate 4.00.
     cost = PRICES.cost("openai", "gpt-6.2-sol", "soonest", Usage(input_tokens=M), NOV)
-    assert cost.standard_usd == cost.tier_usd == Decimal("2")
+    assert cost.standard_usd == cost.tier_usd == Decimal("4")
     assert cost.savings_usd == 0
 
 
@@ -60,7 +62,8 @@ def test_openai_cached_and_cache_writes_not_discounted():
 
 def test_missing_12h_write_price_means_unknown():
     usage = Usage(input_tokens=100, cache_write_12h_tokens=50)
-    cost = PRICES.cost("openai", "gpt-6.1-terra", "8h", usage, NOV)
+    # The table has no 12-hour cache-write rate for Google models.
+    cost = PRICES.cost("google", "gemini-4-neon", "deferred", usage, NOV)
     assert cost.standard_usd is None and cost.savings_usd is None
     assert cost.note == PRICE_UNKNOWN
 

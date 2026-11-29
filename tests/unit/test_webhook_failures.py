@@ -9,7 +9,7 @@ from conftest import AUTH, Clock, running
 from pydantic import SecretStr, ValidationError
 from test_webhooks import SECRET, Capture, hook_settings
 
-from deferred_broker.config import Settings
+from deferred_broker.config import Settings, WebhookEndpoint
 from deferred_broker.providers.fake import FakeProvider
 from deferred_broker.states import JobState
 from deferred_broker.store import Job, Store
@@ -91,7 +91,11 @@ async def test_undecodable_secret_is_one_counted_attempt(make_settings):
     # Settings refuses this secret at startup; deliver still copes if one gets through.
     clock = Clock()
     settings = hook_settings(make_settings).model_copy(
-        update={"webhook_secret": SecretStr("whsec_abcde")}
+        update={
+            "webhook_endpoints": (
+                WebhookEndpoint("https://hooks.example.com", (SecretStr("whsec_abcde"),)),
+            )
+        }
     )
     capture = Capture([200])
     store, queue = queue_for(settings, capture, clock)
@@ -158,9 +162,12 @@ def test_bad_whsec_secret_fails_at_startup_without_echoing_it(make_settings, sec
     assert not key or key not in message
 
 
-def test_good_and_raw_secrets_still_accepted(make_settings):
-    assert make_settings(BROKER_WEBHOOK_SECRET=SECRET).webhook_secret is not None
-    assert make_settings(BROKER_WEBHOOK_SECRET="plain-raw-secret").webhook_secret is not None
+def test_endpoint_keys_must_be_whsec(make_settings):
+    # BROKER_WEBHOOK_SECRET took raw secrets too; the endpoint registry takes whsec_ only.
+    endpoints = make_settings(BROKER_WEBHOOK_ENDPOINTS=f'{{"https://h.example.com": "{SECRET}"}}')
+    assert len(endpoints.webhook_endpoints) == 1
+    with pytest.raises(ValidationError):
+        make_settings(BROKER_WEBHOOK_ENDPOINTS='{"https://h.example.com": "plain-raw-secret"}')
 
 
 async def test_submit_rejects_a_url_httpx_cannot_send(make_settings, clock):

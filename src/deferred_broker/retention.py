@@ -88,15 +88,23 @@ class Retention:
 
     def _finish(self, purged: int) -> None:
         log.info("retention purge done", extra={"jobs_purged": purged})
-        if purged:
-            # secure_delete zeroes the freed space, but in WAL mode the purged content
-            # stays in the main file and in older -wal frames until a checkpoint resets
-            # the log. On the loop on purpose: with one connection it is quick.
+        # secure_delete zeroes the freed space, but in WAL mode the purged content stays
+        # in the main file and in older -wal frames until a checkpoint resets the log.
+        # Every batch that deleted rows left a pending row in the database, so a sweep
+        # that deletes nothing still checkpoints after a stop or a busy checkpoint, until
+        # one succeeds. On the loop on purpose: the checkpoint never waits for a reader.
+        if purged or self._store.checkpoint_pending():
             busy, frames, checkpointed = self._store.checkpoint_truncate()
             log.debug(
                 "retention checkpoint done",
                 extra={"busy": busy, "wal_frames": frames, "checkpointed_frames": checkpointed},
             )
+            if busy:
+                log.warning(
+                    "retention checkpoint blocked by another database connection; "
+                    "purged content may remain in the database files until a later sweep",
+                    extra={"wal_frames": frames, "checkpointed_frames": checkpointed},
+                )
 
     async def run(self) -> None:
         if not self.enabled:

@@ -10,9 +10,13 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md LICENSE ./
-RUN uv sync --frozen --no-dev --extra google --no-install-project
+# --locked: refuse a uv.lock that is out of date with pyproject.toml. The project is
+# built with the backend pinned in [build-system] and [tool.uv]
+# build-constraint-dependencies, which only that backend and its dependencies may be
+# downloaded for.
+RUN uv sync --locked --no-dev --extra google --no-install-project
 COPY src ./src
-RUN uv sync --frozen --no-dev --extra google --no-editable
+RUN uv sync --locked --no-dev --extra google --no-editable
 
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 RUN groupadd --gid 10001 broker \
@@ -29,4 +33,8 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).status == 200 else 1)"]
 # One worker: SQLite and the per-job locks are process-local (see README, Limits).
-CMD ["uvicorn", "deferred_broker.app:create_app", "--factory", "--workers", "1", "--host", "0.0.0.0", "--port", "8080", "--no-server-header"]
+# Admission limit: once 256 connections are open or 256 requests are in progress,
+# uvicorn answers each further request with 503 instead of running it. Idle keep-alive
+# connections close after 5 s (the uvicorn default, kept explicit), so they do not hold
+# the limit for long. Override the command to change either value.
+CMD ["uvicorn", "deferred_broker.app:create_app", "--factory", "--workers", "1", "--host", "0.0.0.0", "--port", "8080", "--no-server-header", "--limit-concurrency", "256", "--timeout-keep-alive", "5"]

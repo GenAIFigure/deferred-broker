@@ -14,18 +14,20 @@ Two checks guard every outbound webhook:
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import ipaddress
 import socket
 import ssl
 import unicodedata
+import urllib.request
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpcore
 import httpx
 
-from deferred_broker.config import Settings
+from deferred_broker.config import ENCODED_SEPARATOR, Settings
 from deferred_broker.logging import get_logger
 
 log = get_logger(__name__)
@@ -48,6 +50,14 @@ class WebhookURLError(ValueError):
     pass
 
 
+class ResolveBusy(WebhookURLError):
+    """Every submit-time lookup slot stayed taken until the deadline: retry later."""
+
+
+class ResolveTimeout(WebhookURLError):
+    """A submit-time lookup did not finish by the deadline: transient, retry later."""
+
+
 def blocked_class(ip: IPAddress) -> str | None:
     """Return the class that makes ``ip`` non-public (loopback, private, ...), or None."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -56,6 +66,9 @@ def blocked_class(ip: IPAddress) -> str | None:
     checks = [
         (ip.is_loopback, "loopback"),
         (ip.is_link_local, "link-local"),
+        # fec0::/10 (RFC 3879 deprecated it, but networks may still route it). Python
+        # counts it as global, so it needs its own check.
+        (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local, "site-local"),
         (ip.is_multicast, "multicast"),
         (ip.is_unspecified, "unspecified"),
         (ip.is_reserved, "reserved"),
@@ -165,6 +178,19 @@ def check_shape(url: str, settings: Settings) -> Target:
         raise WebhookURLError("webhook_url has no host")
     if "%" in host:
         raise WebhookURLError("IPv6 zone identifiers are not allowed")
+    # A receiver may decode %2e%2e to "..", so the path the broker matched against
+    # the endpoint registry would not be the path the receiver serves.
+    if any(unquote(segment) in (".", "..") for segment in parts.path.split("/")):
+        raise WebhookURLError("webhook_url must not contain dot segments")
+    # For the same reason: a receiver or proxy may decode %2F or %5C to a separator, or
+    # read a backslash as "/", so "/a/..%2Fb" could be served as "/b" while it matched
+    # the endpoint "/a". httpx sends all three unchanged.
+    if "\\" in url:
+        raise WebhookURLError("webhook_url must not contain a backslash")
+    if ENCODED_SEPARATOR.search(parts.path):
+        raise WebhookURLError(
+            "webhook_url must not contain an encoded slash or backslash (%2F, %5C) in its path"
+        )
     port = port or (443 if scheme == "https" else 80)
     allowed = settings.webhook_allowed_ports
     if allowed is not None and port not in allowed:
@@ -189,6 +215,47 @@ async def system_resolver(host: str, port: int) -> list[str]:
     loop = asyncio.get_running_loop()
     infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
+
+
+class SubmitResolver:
+    """Submit-time DNS with a deadline per lookup and a cap on lookups in flight.
+
+    ``getaddrinfo`` runs in a worker thread that cannot be cancelled, so a lookup keeps
+    its slot until it really ends, also after its caller gave up at the deadline. A
+    slow resolver therefore fills at most ``concurrency`` threads.
+    """
+
+    def __init__(self, resolver: Resolver, timeout: float, concurrency: int) -> None:
+        self._resolver = resolver
+        self._timeout = timeout
+        self._slots = asyncio.Semaphore(concurrency)
+
+    async def __call__(self, host: str, port: int) -> list[str]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._slots.acquire()
+        except TimeoutError:
+            raise ResolveBusy(
+                "too many webhook host lookups are in progress; retry later"
+            ) from None
+        lookup = asyncio.ensure_future(self._resolver(host, port))
+        lookup.add_done_callback(self._release)
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await asyncio.shield(lookup)
+        except TimeoutError:
+            raise ResolveTimeout(
+                f"{host!r} did not resolve within BROKER_WEBHOOK_DNS_TIMEOUT_SECONDS "
+                f"({self._timeout:g} s); retry later"
+            ) from None
+
+    def _release(self, lookup: asyncio.Future[list[str]]) -> None:
+        self._slots.release()
+        # Retrieved so an error after the deadline is not reported as never retrieved.
+        if not lookup.cancelled():
+            lookup.exception()
 
 
 async def vet_host(host: str, port: int, resolver: Resolver, allow_private: bool) -> list[str]:
@@ -292,6 +359,37 @@ def check_vetting_pool(transport: httpx.AsyncHTTPTransport, backend: VettingBack
         )
 
 
+class _NoCookies(http.cookiejar.DefaultCookiePolicy):
+    """Refuses to store or send any cookie."""
+
+    def set_ok(self, cookie: http.cookiejar.Cookie, request: urllib.request.Request) -> bool:
+        return False
+
+    def return_ok(self, cookie: http.cookiejar.Cookie, request: urllib.request.Request) -> bool:
+        return False
+
+    def domain_return_ok(self, domain: str, request: urllib.request.Request) -> bool:
+        return False
+
+    def path_return_ok(self, path: str, request: urllib.request.Request) -> bool:
+        return False
+
+
+def callback_client(transport: httpx.AsyncBaseTransport, timeout: float) -> httpx.AsyncClient:
+    """The webhook client around ``transport``: no redirects, env proxies or cookies.
+
+    httpx keeps one cookie jar per client and fills it from every response, read or
+    not, so a cookie set by one receiver would go out with a later job's delivery.
+    """
+    return httpx.AsyncClient(
+        transport=transport,
+        timeout=httpx.Timeout(timeout),
+        follow_redirects=False,
+        trust_env=False,
+        cookies=http.cookiejar.CookieJar(policy=_NoCookies()),
+    )
+
+
 def vetted_client(
     settings: Settings,
     resolver: Resolver = system_resolver,
@@ -311,9 +409,4 @@ def vetted_client(
     )
     transport._pool = pool
     check_vetting_pool(transport, backend)
-    return httpx.AsyncClient(
-        transport=transport,
-        timeout=httpx.Timeout(settings.webhook_timeout_seconds),
-        follow_redirects=False,
-        trust_env=False,
-    )
+    return callback_client(transport, settings.webhook_timeout_seconds)

@@ -71,7 +71,10 @@ def main() -> None:
                     {"call_id": c["call_id"], "output": '{"result": "done"}'}
                     for c in job["turns"][-1]["tool_calls"]
                 ]
-                call(args.url, token, "POST", f"/jobs/{job_id}/continue", {"tool_results": results})
+                # after_turn names the turn these results answer: if another client
+                # continued the job first, the broker answers 409 instead of a second turn.
+                body = {"after_turn": job["turns"][-1]["seq"], "tool_results": results}
+                call(args.url, token, "POST", f"/jobs/{job_id}/continue", body)
                 continued.add(job_id)
         if all(job["state"] in DONE for job in jobs.values()):
             break

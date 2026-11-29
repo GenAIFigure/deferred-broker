@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 
 import httpx
 from conftest import AUTH, START, running
@@ -11,7 +13,8 @@ from deferred_broker.api import iso
 from deferred_broker.providers.fake import RUN_FOR, FakeProvider
 from deferred_broker.retention import DAY_SECONDS
 
-SECRET = "whsec_c2VjcmV0c2VjcmV0c2VjcmV0"
+SECRET = "whsec_" + base64.b64encode(b"test-receiver-key-0123456789abcd").decode()
+ENDPOINTS = json.dumps({"https://hooks.example.com": SECRET})
 DAY_START = START - START % DAY_SECONDS  # 2027-01-15T00:00:00Z
 
 
@@ -37,7 +40,7 @@ async def submit(client, headers: dict | None = None, **extra) -> dict:
 
 
 async def test_savings_identical_across_a_purge(make_settings, clock):
-    settings = make_settings(BROKER_RETENTION_DAYS="2", BROKER_WEBHOOK_SECRET=SECRET)
+    settings = make_settings(BROKER_RETENTION_DAYS="2", BROKER_WEBHOOK_ENDPOINTS=ENDPOINTS)
     async with running(settings, providers=fake(clock), clock=clock, webhook_client=hooks(200)) as (
         client,
         app,
@@ -51,7 +54,7 @@ async def test_savings_identical_across_a_purge(make_settings, clock):
         # A multi-turn job: the tool turn waits for the caller, then a follow-up.
         multi = await submit(client, model="fake-tool", tier="soonest")
         await drive(app, clock, seconds=6 * RUN_FOR, step=30)
-        result = {"tool_results": [{"call_id": "call_fake_1", "output": "42"}]}
+        result = {"after_turn": 1, "tool_results": [{"call_id": "call_fake_1", "output": "42"}]}
         url = f"/jobs/{multi['id']}/continue"
         assert (await client.post(url, json=result, headers=AUTH)).status_code == 202
         await drive(app, clock, seconds=6 * RUN_FOR, step=30)
@@ -78,7 +81,7 @@ async def test_savings_identical_across_a_purge(make_settings, clock):
 
 
 async def test_a_job_with_a_pending_webhook_survives_the_purge(make_settings, clock):
-    settings = make_settings(BROKER_RETENTION_DAYS="2", BROKER_WEBHOOK_SECRET=SECRET)
+    settings = make_settings(BROKER_RETENTION_DAYS="2", BROKER_WEBHOOK_ENDPOINTS=ENDPOINTS)
     async with running(settings, providers=fake(clock), clock=clock, webhook_client=hooks(500)) as (
         client,
         app,
@@ -137,7 +140,7 @@ async def test_continue_on_a_job_that_vanished_gives_404(make_settings, clock, m
         job = await submit(client, model="fake-tool", tier="soonest")
         await drive(app, clock, seconds=6 * RUN_FOR, step=30)
         url = f"/jobs/{job['id']}/continue"
-        result = {"tool_results": [{"call_id": "call_fake_1", "output": "42"}]}
+        result = {"after_turn": 1, "tool_results": [{"call_id": "call_fake_1", "output": "42"}]}
         store = app.state.store
 
         def vanished(*args, **kwargs):

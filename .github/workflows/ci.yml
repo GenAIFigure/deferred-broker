@@ -17,12 +17,18 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          # The same uv as the Docker build stage; setup-uv verifies the download against
+          # the checksum it bundles for this version.
+          version: "0.13.0"
+          require-checksums: "true"
           python-version: "3.12"
-      - run: uv sync --frozen
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run mypy src
-      - run: uv run pytest -q
+      # --locked fails when uv.lock is out of date with pyproject.toml (dependencies and
+      # the build constraints), on the sync and on every later step.
+      - run: uv sync --locked
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked mypy src
+      - run: uv run --locked pytest -q
 
   docker:
     runs-on: ubuntu-latest

@@ -3,6 +3,10 @@
 Planning assumption: a job with ``turns_expected`` turns needs at most
 ``target_hours * turns_expected`` hours, because each turn starts after the
 previous one finished and each vendor target applies per request.
+
+``soonest`` (OpenAI) and ``standard`` (Google) have no vendor completion target:
+the vendors document no time bound for them. Their ``completion_target_hours``
+is None, a choice of one is a best-effort choice, and the job has no finish bound.
 """
 
 from __future__ import annotations
@@ -51,12 +55,19 @@ FAKE_MODELS = frozenset(
 class Tier:
     provider: str
     name: str
+    # Basis for poll delays and the overdue check; 0 for a tier without a target.
     target_hours: float
     discount: Decimal
     followups: bool
     models: frozenset[str] | None  # None: any model of the provider
     source_url: str
     checked_on: str
+    # The vendor's completion target per turn; None when the vendor states none.
+    completion_target_hours: float | None = None
+
+    @property
+    def best_effort(self) -> bool:
+        return self.completion_target_hours is None
 
     def supports(self, model: str) -> bool:
         return self.models is None or model in self.models
@@ -66,17 +77,17 @@ class Tier:
         return f"{self.provider}/{self.name}"
 
 
-# provider, tier, target hours per turn, follow-ups, models, source
-_CATALOGUE: list[tuple[str, str, float, bool, frozenset[str] | None, str]] = [
-    ("openai", "soonest", 0.0, True, None, OPENAI_BG),
+# provider, tier, vendor target hours per turn (None: no target), follow-ups, models, source
+_CATALOGUE: list[tuple[str, str, float | None, bool, frozenset[str] | None, str]] = [
+    ("openai", "soonest", None, True, None, OPENAI_BG),
     ("openai", "2h", 2.0, True, OPENAI_WINDOW_MODELS, OPENAI_BG),
     ("openai", "8h", 8.0, True, OPENAI_WINDOW_MODELS, OPENAI_BG),
-    ("google", "standard", 0.0, True, None, GOOGLE_DEF),
+    ("google", "standard", None, True, None, GOOGLE_DEF),
     ("google", "deferred", 24.0, True, GOOGLE_DEFERRED_MODELS, GOOGLE_DEF),
-    ("fake", "soonest", 0.0, True, FAKE_MODELS, "fake"),
+    ("fake", "soonest", None, True, FAKE_MODELS, "fake"),
     ("fake", "2h", 2.0, True, FAKE_MODELS, "fake"),
     ("fake", "8h", 8.0, True, FAKE_MODELS, "fake"),
-    ("fake", "standard", 0.0, True, FAKE_MODELS, "fake"),
+    ("fake", "standard", None, True, FAKE_MODELS, "fake"),
     ("fake", "deferred", 24.0, True, FAKE_MODELS, "fake"),
 ]
 
@@ -92,12 +103,13 @@ def catalogue(prices: PriceTable) -> list[Tier]:
         Tier(
             provider,
             name,
-            hours,
+            0.0 if hours is None else hours,
             prices.discount(provider, name),
             followups,
             None if models is None else models | prices.tier_additions(provider, name),
             src,
             CHECKED_ON,
+            completion_target_hours=hours,
         )
         for provider, name, hours, followups, models, src in _CATALOGUE
     ]
@@ -152,7 +164,8 @@ class Decision:
     model: str
     tier: Tier
     cost: Cost
-    planned_hours: float
+    # None for a best-effort tier: no vendor target, so no finish bound.
+    planned_hours: float | None
     reason: str
 
 
@@ -221,31 +234,55 @@ def choose(
     if hours_left is not None:
         if hours_left <= 0:
             raise NoTierFits("deadline is not in the future")
-        fitting = [o for o in options if o[0].target_hours * turns_expected <= hours_left]
+        # A tier without a vendor target cannot be shown to fit or to miss the deadline;
+        # it stays a candidate, and choosing it is reported as best effort.
+        fitting = [
+            o
+            for o in options
+            if o[0].completion_target_hours is None
+            or o[0].completion_target_hours * turns_expected <= hours_left
+        ]
         if not fitting:
+            # Only an explicit tier gets here: a best-effort tier always stays a candidate.
             fastest = min(available, key=lambda o: o[0].target_hours)[0]
+            hint = (
+                f"fastest option is {fastest.key}, best effort without a vendor completion target"
+                if fastest.best_effort
+                else f"fastest option is {fastest.key} with {fastest.target_hours:g}h per turn"
+            )
             raise NoTierFits(
                 f"no tier meets the deadline ({hours_left:.1f}h for {turns_expected} turn(s)); "
-                f"fastest option is {fastest.key} with {fastest.target_hours:g}h per turn"
+                + hint
             )
         options = fitting
 
     options.sort(key=_cost_key)
     tier, model, cost = options[0]
-    planned = tier.target_hours * turns_expected
+    target = tier.completion_target_hours
+    planned = None if target is None else target * turns_expected
+    best_effort = (
+        f"best effort: {tier.key} has no vendor completion target, so the job has no finish bound"
+    )
+    priced = "estimated tier cost" if cost.tier_usd is not None else "price unknown, by discount"
     if explicit_tier is not None:
         reason = f"tier {tier.key} set explicitly"
+        if planned is None:
+            reason += f"; {best_effort}"
     else:
-        priced = (
-            "estimated tier cost" if cost.tier_usd is not None else "price unknown, by discount"
-        )
-        reason = (
-            f"{tier.key} plans {planned:g}h for {turns_expected} turn(s) within "
-            f"{hours_left:.1f}h and is the cheapest of {len(options)} fitting option(s) "
-            f"({priced})"
-            if hours_left is not None
-            else f"{tier.key} is the cheapest of {len(options)} option(s) ({priced})"
-        )
+        if planned is None:
+            within = f" within {hours_left:.1f}h" if hours_left is not None else ""
+            reason = (
+                f"{best_effort}; it is the cheapest of {len(options)} option(s){within} "
+                f"for {turns_expected} turn(s) ({priced})"
+            )
+        elif hours_left is not None:
+            reason = (
+                f"{tier.key} plans {planned:g}h for {turns_expected} turn(s) within "
+                f"{hours_left:.1f}h and is the cheapest of {len(options)} fitting option(s) "
+                f"({priced})"
+            )
+        else:
+            reason = f"{tier.key} is the cheapest of {len(options)} option(s) ({priced})"
         if skipped:
             reason += f"; not allowed by the operator price file: {', '.join(skipped)}"
     return Decision(tier.provider, model, tier, cost, planned, reason)

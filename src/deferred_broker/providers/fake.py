@@ -16,6 +16,7 @@ Models:
 
 from __future__ import annotations
 
+import dataclasses
 import secrets
 import time
 from collections.abc import Callable
@@ -79,6 +80,13 @@ class FakeProvider:
             started = int(millis) / 1000
         except ValueError as exc:
             raise ProviderError("unknown fake id", status_code=404) from exc
+        # Like a vendor response, every status names the tier that served it.
+        status = self._scripted(vendor_id, model, tier, kind, started)
+        return dataclasses.replace(status, vendor_tier=tier)
+
+    def _scripted(
+        self, vendor_id: str, model: str, tier: str, kind: str, started: float
+    ) -> TurnStatus:
         if vendor_id in self._cancelled:
             return TurnStatus(JobState.CANCELLED, "cancelled")
         elapsed = (self._clock() - started) * self.time_scale
@@ -125,9 +133,9 @@ class FakeProvider:
         if current.state not in (JobState.QUEUED, JobState.IN_PROGRESS):
             raise ProviderError(f"fake: cannot cancel in state {current.state}", status_code=409)
         if vendor_id.startswith("fake:fake-cancel-race:"):
-            return self._completed()
+            return dataclasses.replace(self._completed(), vendor_tier=current.vendor_tier)
         self._cancelled.add(vendor_id)
-        return TurnStatus(JobState.CANCELLED, "cancelled")
+        return TurnStatus(JobState.CANCELLED, "cancelled", vendor_tier=current.vendor_tier)
 
     async def aclose(self) -> None:
         return None

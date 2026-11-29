@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 from conftest import AUTH, Clock, running
+from test_webhooks import ENDPOINTS as HOOK_ENDPOINTS
 
 from deferred_broker.poller import Poller
 from deferred_broker.providers.base import ProviderError
@@ -138,9 +139,7 @@ async def test_restart_survival(make_settings):
 
 async def test_repeated_vendor_404_fails_the_job_and_fires_the_webhook(make_settings, clock):
     gone = BrokenFetch(clock, ProviderError("fetch failed, HTTP 404: not_found", status_code=404))
-    settings = make_settings(
-        BROKER_POLL_MAX_NOT_FOUND="3", BROKER_WEBHOOK_SECRET="whsec_c2VjcmV0c2VjcmV0c2VjcmV0"
-    )
+    settings = make_settings(BROKER_POLL_MAX_NOT_FOUND="3", BROKER_WEBHOOK_ENDPOINTS=HOOK_ENDPOINTS)
     async with running(settings, providers={"fake": gone}, clock=clock) as (client, app):
         job = await submit(client, tier="deferred", webhook_url="https://hooks.example.com/b")
         views = []
@@ -230,7 +229,7 @@ async def test_unexpected_poll_error_pushes_the_turn_out_by_the_cap(make_setting
 async def test_repeated_fetch_failures_fail_the_job_and_fire_the_webhook(make_settings, clock):
     down = BrokenFetch(clock, ProviderError("fetch failed, HTTP 401: invalid key", status_code=401))
     settings = make_settings(
-        BROKER_POLL_MAX_FETCH_FAILURES="3", BROKER_WEBHOOK_SECRET="whsec_c2VjcmV0c2VjcmV0c2VjcmV0"
+        BROKER_POLL_MAX_FETCH_FAILURES="3", BROKER_WEBHOOK_ENDPOINTS=HOOK_ENDPOINTS
     )
     async with running(settings, providers={"fake": down}, clock=clock) as (client, app):
         job = await submit(client, tier="2h", webhook_url="https://hooks.example.com/b")

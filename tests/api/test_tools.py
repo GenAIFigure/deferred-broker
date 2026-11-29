@@ -79,7 +79,9 @@ async def test_openai_tool_flow_sends_tools_on_every_turn(make_settings, clock):
             for i, c in enumerate(calls)
         ]
         url = f"/jobs/{job['id']}/continue"
-        response = await client.post(url, json={"tool_results": results}, headers=AUTH)
+        response = await client.post(
+            url, json={"after_turn": 1, "tool_results": results}, headers=AUTH
+        )
         assert response.status_code == 202
         follow_up = json.loads(create.calls[1].request.content)
         assert follow_up["previous_response_id"] == first_id
@@ -138,7 +140,9 @@ async def test_google_tool_flow_sends_turn_scoped_fields_on_every_turn(make_sett
 
         result = {"type": "function_call_output", "call_id": call["call_id"], "output": "175.5"}
         url = f"/jobs/{job['id']}/continue"
-        response = await client.post(url, json={"tool_results": [result]}, headers=AUTH)
+        response = await client.post(
+            url, json={"after_turn": 1, "tool_results": [result]}, headers=AUTH
+        )
         assert response.status_code == 202
         follow_up = json.loads(create.calls[1].request.content)
         assert follow_up["previous_interaction_id"] == first_id

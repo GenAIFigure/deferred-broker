@@ -211,6 +211,9 @@ class FixedPrices:
         self.calls += 1
         return self._cost
 
+    def discounted(self, provider: str, tier: str) -> bool:
+        return True
+
 
 def test_ledger_costs_are_frozen_at_the_price_used_when_the_turn_finished(tmp_path):
     path = str(tmp_path / "db.sqlite")

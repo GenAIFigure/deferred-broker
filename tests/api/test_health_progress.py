@@ -1,11 +1,15 @@
 """GET /health poller progress: counts only, cached, and 503 on a stalled dispatcher."""
 
+import base64
+import json
+
 from conftest import AUTH, START, running
 
 from deferred_broker.poller import PROGRESS_TTL_SECONDS, STALL_MIN_SECONDS
 from deferred_broker.providers.fake import FakeProvider
 
-SECRET = "whsec_c2VjcmV0c2VjcmV0c2VjcmV0"
+SECRET = "whsec_" + base64.b64encode(b"test-receiver-key-0123456789abcd").decode()
+ENDPOINTS = json.dumps({"https://hooks.example.com": SECRET})
 POLLER_KEYS = {
     "last_scan_age_seconds",
     "in_flight",
@@ -51,7 +55,7 @@ async def test_exact_key_set_without_auth(make_settings, clock):
 
 async def test_body_names_no_job_model_url_tenant_or_error(make_settings, clock):
     fake = {"fake": FakeProvider(speed=1, clock=clock)}
-    settings = make_settings(BROKER_WEBHOOK_SECRET=SECRET, BROKER_OVERDUE_GRACE_SECONDS="0")
+    settings = make_settings(BROKER_WEBHOOK_ENDPOINTS=ENDPOINTS, BROKER_OVERDUE_GRACE_SECONDS="0")
     async with running(settings, providers=fake, clock=clock) as (client, app):
         hook = "https://hooks.example.com/private-hook-path"
         meta = {"tenant": "tenant-acme-7731"}
@@ -92,7 +96,7 @@ async def test_body_names_no_job_model_url_tenant_or_error(make_settings, clock)
 async def test_counts_with_an_injected_clock(make_settings, clock):
     # time_scale 10: a 2h turn with 600 s grace is overdue (7200 + 600) / 10 = 780 s in.
     fake = {"fake": FakeProvider(speed=10, clock=clock)}
-    settings = make_settings(BROKER_WEBHOOK_SECRET=SECRET, BROKER_OVERDUE_GRACE_SECONDS="600")
+    settings = make_settings(BROKER_WEBHOOK_ENDPOINTS=ENDPOINTS, BROKER_OVERDUE_GRACE_SECONDS="600")
     async with running(settings, providers=fake, clock=clock) as (client, app):
         store = app.state.store
         window = await submit(client, model="fake-slow", tier="2h")
@@ -119,13 +123,14 @@ async def test_counts_with_an_injected_clock(make_settings, clock):
         clock.advance(PROGRESS_TTL_SECONDS)  # START + 5: the fast turn is due
         got = await poller_body()
         assert (got["due"], got["overdue"], got["oldest_overdue_seconds"]) == (1, 0, None)
-        # The fast turn (0 h window) is overdue at 600 / 10 = 60 s.
+        # The fast turn is best effort (soonest, stored as 0 h): never overdue, also
+        # after the 600 / 10 = 60 s grace.
         clock.advance(60)  # START + 65
         got = await poller_body()
-        assert (got["due"], got["overdue"], got["oldest_overdue_seconds"]) == (1, 1, 5.0)
-        clock.advance(735)  # START + 800: both overdue, the oldest since START + 60
+        assert (got["due"], got["overdue"], got["oldest_overdue_seconds"]) == (1, 0, None)
+        clock.advance(735)  # START + 800: the 2h turn is overdue since START + 780
         got = await poller_body()
-        assert (got["due"], got["overdue"], got["oldest_overdue_seconds"]) == (1, 2, 740.0)
+        assert (got["due"], got["overdue"], got["oldest_overdue_seconds"]) == (1, 1, 20.0)
         # Finish the fast job: it leaves due and overdue, and its webhook is queued.
         await app.state.poller.run_once()
         assert store.get_job(fast).state.value == "completed"
