@@ -5,15 +5,17 @@ All times are stored as Unix seconds (REAL, UTC). No secret is ever written here
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from deferred_broker.providers.base import ToolCall, Usage
-from deferred_broker.states import ACTIVE, JobState, transition
+from deferred_broker.states import ACTIVE, TURN_DONE, JobState, can_transition, transition
 
 MIGRATIONS: list[str] = [
     # Version 1
@@ -84,6 +86,16 @@ MIGRATIONS: list[str] = [
     ALTER TABLE jobs ADD COLUMN idempotency_key TEXT;
     CREATE UNIQUE INDEX jobs_idempotency_key ON jobs (idempotency_key);
     """,
+    # Version 3: tools and vendor options per job (JSON text), indexes for GET /jobs,
+    # the deliveries of one job and /savings.
+    """
+    ALTER TABLE jobs ADD COLUMN tools TEXT;
+    ALTER TABLE jobs ADD COLUMN vendor_options TEXT;
+    CREATE INDEX jobs_created ON jobs (created_at, id);
+    CREATE INDEX jobs_state_created ON jobs (state, created_at);
+    CREATE INDEX deliveries_job ON deliveries (job_id);
+    CREATE INDEX turns_finished ON turns (finished_at);
+    """,
 ]
 
 
@@ -108,6 +120,9 @@ class Job:
     continuation_id: str | None
     last_error: str | None
     idempotency_key: str | None = None
+    # Vendor tool declarations and allowlisted request fields, sent on every turn.
+    tools: list[dict[str, Any]] | None = None
+    vendor_options: dict[str, Any] | None = None
 
 
 @dataclass
@@ -150,6 +165,53 @@ class Delivery:
     delivered_at: float | None
 
 
+@dataclass
+class JobSummary:
+    """A job with the turn figures that GET /jobs shows, read in one query."""
+
+    job: Job
+    turns: int
+    overdue: bool  # the latest turn is overdue
+    last_finished_at: float | None
+
+
+@dataclass
+class BilledTurn:
+    """The columns /savings needs from one turn with usage."""
+
+    job_id: str
+    provider: str
+    model: str
+    tier: str
+    usage: Usage
+    finished_at: float
+
+
+def deadline_missed(job: Job, turns: list[Turn], now: float) -> bool:
+    """True when the caller's deadline has passed before the job reached a final state.
+
+    A job that waits for the caller (``requires_action``, ``requires_continuation``)
+    is judged by its last finished turn, because the broker cannot speed up the caller.
+    """
+    # Only turns the vendor accepted: a refused or interrupted follow-up attempt says
+    # nothing about how fast the vendor worked.
+    finished = [t.finished_at for t in turns if t.finished_at is not None and t.vendor_id]
+    return deadline_missed_by(job, max(finished) if finished else None, now)
+
+
+def deadline_missed_by(job: Job, last_finished_at: float | None, now: float) -> bool:
+    """``deadline_missed`` from the latest ``finished_at`` of the job's turns."""
+    if job.deadline is None:
+        return False
+    if job.state in TURN_DONE:
+        return last_finished_at is not None and last_finished_at > job.deadline
+    return now > job.deadline
+
+
+def _json_or_none(value: Any) -> str | None:
+    return json.dumps(value) if value is not None else None
+
+
 def _job(row: sqlite3.Row) -> Job:
     return Job(
         id=row["id"],
@@ -171,6 +233,8 @@ def _job(row: sqlite3.Row) -> Job:
         continuation_id=row["continuation_id"],
         last_error=row["last_error"],
         idempotency_key=row["idempotency_key"],
+        tools=json.loads(row["tools"]) if row["tools"] else None,
+        vendor_options=json.loads(row["vendor_options"]) if row["vendor_options"] else None,
     )
 
 
@@ -214,6 +278,7 @@ class Store:
         self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
+        self._tx_depth = 0
         self._conn.execute("PRAGMA foreign_keys = ON")
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
@@ -222,6 +287,33 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Run the enclosed store calls as one SQLite transaction.
+
+        Nested use joins the outer transaction. Never ``await`` inside the block:
+        the lock is re-entrant per thread, so another coroutine on the event loop
+        would join the open transaction.
+        """
+        with self._lock:
+            if self._tx_depth:
+                self._tx_depth += 1
+                try:
+                    yield
+                finally:
+                    self._tx_depth -= 1
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth = 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth = 0
+                self._conn.execute("ROLLBACK")
+                raise
+            self._tx_depth = 0
+            self._conn.execute("COMMIT")
 
     # Schema
 
@@ -265,17 +357,19 @@ class Store:
                     id, provider, model, tier, state, created_at, updated_at,
                     deadline, worst_case_finish, turns_expected, max_output_tokens,
                     instructions, webhook_url, metadata, decision_reason, estimate,
-                    continuation_id, last_error, idempotency_key)
+                    continuation_id, last_error, idempotency_key, tools, vendor_options)
                 VALUES (
                     :id, :provider, :model, :tier, :state, :created_at, :updated_at,
                     :deadline, :worst_case_finish, :turns_expected, :max_output_tokens,
                     :instructions, :webhook_url, :metadata, :decision_reason, :estimate,
-                    :continuation_id, :last_error, :idempotency_key)""",
+                    :continuation_id, :last_error, :idempotency_key, :tools, :vendor_options)""",
                 {
                     **asdict(job),
                     "state": job.state.value,
                     "metadata": json.dumps(job.metadata),
                     "estimate": json.dumps(job.estimate),
+                    "tools": _json_or_none(job.tools),
+                    "vendor_options": _json_or_none(job.vendor_options),
                 },
             )
 
@@ -291,6 +385,67 @@ class Store:
             ).fetchone()
         return _job(row) if row else None
 
+    def release_idempotency_key(self, job_id: str) -> None:
+        """Unbind the job's key, so a retry with the same key submits again."""
+        with self._lock:
+            self._conn.execute("UPDATE jobs SET idempotency_key = NULL WHERE id = ?", (job_id,))
+
+    def list_jobs(
+        self,
+        *,
+        states: list[JobState] | None = None,
+        provider: str | None = None,
+        created_after: float | None = None,
+        created_before: float | None = None,
+        after: tuple[float, str] | None = None,
+        limit: int = 50,
+    ) -> list[JobSummary]:
+        """Jobs newest first, keyset-paged on ``(created_at, id)``.
+
+        ``created_after`` is inclusive, ``created_before`` exclusive. ``after`` is the
+        ``(created_at, id)`` of the last job of the previous page.
+        """
+        where: list[str] = []
+        params: list[Any] = []
+        if states:
+            where.append(f"j.state IN ({','.join('?' for _ in states)})")
+            params.extend(s.value for s in states)
+        if provider is not None:
+            where.append("j.provider = ?")
+            params.append(provider)
+        if created_after is not None:
+            where.append("j.created_at >= ?")
+            params.append(created_after)
+        if created_before is not None:
+            where.append("j.created_at < ?")
+            params.append(created_before)
+        if after is not None:
+            where.append("(j.created_at < ? OR (j.created_at = ? AND j.id < ?))")
+            params.extend((after[0], after[0], after[1]))
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT j.*,
+                    (SELECT COUNT(*) FROM turns t WHERE t.job_id = j.id) AS turn_count,
+                    (SELECT t.overdue FROM turns t WHERE t.job_id = j.id
+                     ORDER BY t.seq DESC LIMIT 1) AS last_overdue,
+                    (SELECT MAX(t.finished_at) FROM turns t
+                     WHERE t.job_id = j.id AND t.vendor_id IS NOT NULL)
+                     AS last_finished_at
+                    FROM jobs j {clause}
+                    ORDER BY j.created_at DESC, j.id DESC LIMIT ?""",  # noqa: S608
+                (*params, limit),
+            ).fetchall()
+        return [
+            JobSummary(
+                job=_job(r),
+                turns=int(r["turn_count"]),
+                overdue=bool(r["last_overdue"]),
+                last_finished_at=r["last_finished_at"],
+            )
+            for r in rows
+        ]
+
     def set_job_error(self, job_id: str, last_error: str | None, now: float) -> None:
         """Record or clear ``last_error`` without a state change."""
         with self._lock:
@@ -299,27 +454,71 @@ class Store:
                 (last_error, now, job_id),
             )
 
-    def fail_stale_submitting(self, older_than: float, now: float, error: str) -> int:
-        """Mark jobs and turns left in ``submitting`` before ``older_than`` as failed."""
+    def fail_stale_submitting(
+        self, now: float, error: str, followup_error: str, *, older_than: float | None = None
+    ) -> int:
+        """Mark jobs and turns left in ``submitting`` as failed.
+
+        Every such row counts unless ``older_than`` is given; the broker calls this
+        at startup only, when no submit of this process can be in flight.
+        A first turn in ``submitting`` fails its job. A follow-up turn in ``submitting``
+        (from ``/continue``) fails only that turn: the job keeps its state, so the
+        caller can decide whether to continue again, and ``last_error`` says why.
+        Returns the number of jobs touched.
+        """
         submitting, failed = JobState.SUBMITTING.value, JobState.FAILED.value
-        with self._lock:
-            self._conn.execute("BEGIN")
-            try:
-                cur = self._conn.execute(
-                    """UPDATE jobs SET state = ?, updated_at = ?, last_error = ?
-                       WHERE state = ? AND created_at < ?""",
-                    (failed, now, error, submitting, older_than),
-                )
-                self._conn.execute(
-                    """UPDATE turns SET state = ?, error = ?, finished_at = ?, updated_at = ?
-                       WHERE state = ? AND submitted_at < ?""",
-                    (failed, error, now, now, submitting, older_than),
-                )
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
-            return cur.rowcount
+        # No age limit means every row: compare with +inf.
+        before = float("inf") if older_than is None else older_than
+        with self.transaction():
+            cur = self._conn.execute(
+                """UPDATE jobs SET state = ?, updated_at = ?, last_error = ?
+                   WHERE state = ? AND created_at < ?""",
+                (failed, now, error, submitting, before),
+            )
+            jobs = cur.rowcount
+            cur = self._conn.execute(
+                """UPDATE jobs SET updated_at = ?, last_error = ?
+                   WHERE state != ? AND id IN (
+                       SELECT job_id FROM turns
+                       WHERE state = ? AND submitted_at < ? AND seq > 1)""",
+                (now, followup_error, submitting, submitting, before),
+            )
+            jobs += cur.rowcount
+            self._conn.execute(
+                """UPDATE turns SET state = ?, error = ?, finished_at = ?, updated_at = ?
+                   WHERE state = ? AND submitted_at < ?""",
+                (failed, error, now, now, submitting, before),
+            )
+        return jobs
+
+    def mirror_finished_turns(self, now: float) -> list[tuple[Job, Turn]]:
+        """Copy a finished turn's state onto a job that a stop left active.
+
+        Finds jobs in an active state (queued, in_progress, cancelling) whose newest
+        turn with a vendor id is already done, and moves each job to that turn's
+        state with the turn's error, where the transition table allows it. Returns
+        the moved jobs with their turns, so the caller can queue the webhooks.
+        """
+        active = [s.value for s in ACTIVE]
+        done = [s.value for s in TURN_DONE]
+        moved: list[tuple[Job, Turn]] = []
+        with self.transaction():
+            rows = self._conn.execute(
+                f"""SELECT t.* FROM turns t JOIN jobs j ON j.id = t.job_id
+                    WHERE j.state IN ({",".join("?" for _ in active)})
+                    AND t.state IN ({",".join("?" for _ in done)})
+                    AND t.seq = (SELECT MAX(seq) FROM turns
+                                 WHERE job_id = t.job_id AND vendor_id IS NOT NULL)
+                    ORDER BY t.job_id""",  # noqa: S608
+                (*active, *done),
+            ).fetchall()
+            for row in rows:
+                turn = _turn(row)
+                job = self.get_job(turn.job_id)
+                if job is None or not can_transition(job.state, turn.state):
+                    continue
+                moved.append((self.set_job_state(job.id, turn.state, now, turn.error), turn))
+        return moved
 
     def set_job_state(
         self, job_id: str, new: JobState, now: float, last_error: str | None = None
@@ -374,6 +573,16 @@ class Store:
     def latest_turn(self, job_id: str) -> Turn | None:
         turns = self.turns_for_job(job_id)
         return turns[-1] if turns else None
+
+    def latest_vendor_turn(self, job_id: str) -> Turn | None:
+        """The newest turn the vendor accepted; skips follow-ups that never got a vendor id."""
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT * FROM turns WHERE job_id = ? AND vendor_id IS NOT NULL
+                   ORDER BY seq DESC LIMIT 1""",
+                (job_id,),
+            ).fetchone()
+        return _turn(row) if row else None
 
     def find_turn_by_vendor_id(self, provider: str, vendor_id: str) -> Turn | None:
         with self._lock:
@@ -442,22 +651,30 @@ class Store:
             ).fetchall()
         return [_turn(r) for r in rows]
 
-    def billed_turns_since(self, since: float) -> list[tuple[Job, Turn]]:
+    def billed_turns_since(self, since: float) -> list[BilledTurn]:
+        """Turns with usage that finished at or after ``since``, in one query.
+
+        Reads only the columns /savings needs. Safe to call from a worker thread.
+        """
         with self._lock:
             rows = self._conn.execute(
-                """SELECT t.id AS turn_id, j.id AS job_id FROM turns t
-                   JOIN jobs j ON j.id = t.job_id
+                """SELECT j.id AS job_id, j.provider, j.model, j.tier, t.usage, t.finished_at
+                   FROM turns t JOIN jobs j ON j.id = t.job_id
                    WHERE t.usage IS NOT NULL AND t.finished_at IS NOT NULL
                    AND t.finished_at >= ? ORDER BY t.finished_at""",
                 (since,),
             ).fetchall()
-        out: list[tuple[Job, Turn]] = []
-        for row in rows:
-            job = self.get_job(row["job_id"])
-            turn = self.get_turn(row["turn_id"])
-            if job is not None and turn is not None:
-                out.append((job, turn))
-        return out
+        return [
+            BilledTurn(
+                job_id=r["job_id"],
+                provider=r["provider"],
+                model=r["model"],
+                tier=r["tier"],
+                usage=Usage(**json.loads(r["usage"])),
+                finished_at=r["finished_at"],
+            )
+            for r in rows
+        ]
 
     # Deliveries
 

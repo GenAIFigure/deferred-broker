@@ -19,6 +19,7 @@ from __future__ import annotations
 import secrets
 import time
 from collections.abc import Callable
+from typing import Any
 
 from deferred_broker.providers.base import (
     ProviderError,
@@ -27,6 +28,7 @@ from deferred_broker.providers.base import (
     TurnRequest,
     TurnStatus,
     Usage,
+    check_option_keys,
 )
 from deferred_broker.states import JobState
 from deferred_broker.tiers import FAKE_MODELS
@@ -49,6 +51,10 @@ class FakeProvider:
         self.time_scale = speed
         self._clock = clock
         self._cancelled: set[str] = set()
+
+    def check_vendor_options(self, options: dict[str, Any]) -> None:
+        # Tools are accepted and ignored; the fake has no request fields to tune.
+        check_option_keys(options, frozenset(), "fake vendor_options")
 
     def _new_id(self, request: TurnRequest, kind: str) -> str:
         if request.model not in FAKE_MODELS:

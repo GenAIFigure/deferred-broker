@@ -5,6 +5,27 @@ Sources (checked 2026-11-28):
   https://developers.openai.com/api/docs/api-reference/responses/create
   https://developers.openai.com/api/docs/api-reference/responses/get
   https://developers.openai.com/api/docs/api-reference/responses/cancel
+
+Tools and vendor options (checked 2026-11-29):
+  ``tools`` is passed through as the caller wrote it, in the Responses format
+  (``{"type": "function", "name", "description", "parameters", "strict"}``), and sent
+  again on every follow-up: the function calling guide's follow-up sample with
+  ``previous_response_id`` passes ``tools`` again, and the guide says functions are
+  "usually declared in the tools parameter of each API request".
+  https://developers.openai.com/api/docs/guides/function-calling
+
+  ``vendor_options`` keys, each a create body parameter in the reference
+  (https://developers.openai.com/api/docs/api-reference/responses/create, served at
+  https://developers.openai.com/api/reference/resources/responses/methods/create):
+    tool_choice          "none", "auto", "required" or a tool object
+    parallel_tool_calls  boolean, default true
+    reasoning            Reasoning object, for reasoning models
+    text                 ResponseTextConfig, for example ``format`` for Structured Outputs
+    temperature          number 0 to 2, default 1
+    top_p                number 0 to 1, default 1
+  Every other key is refused, so the broker's own fields (model, input, background,
+  store, service_tier, stream, background_options, previous_response_id,
+  max_output_tokens, instructions) cannot be overridden.
 """
 
 from __future__ import annotations
@@ -23,6 +44,8 @@ from deferred_broker.providers.base import (
     TurnRequest,
     TurnStatus,
     Usage,
+    check_option_keys,
+    handle_from_create,
 )
 from deferred_broker.states import JobState
 
@@ -30,6 +53,10 @@ log = get_logger(__name__)
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 WINDOW_TIERS = ("2h", "8h")
+# Create fields a caller may add through vendor_options; see the module docstring.
+VENDOR_OPTION_KEYS = frozenset(
+    {"tool_choice", "parallel_tool_calls", "reasoning", "text", "temperature", "top_p"}
+)
 
 # Vendor status -> broker state. A completed response that contains function
 # calls is reported as requires_action (see parse_response).
@@ -131,11 +158,10 @@ def build_body(request: TurnRequest, previous_response_id: str | None = None) ->
     else:
         body["input"] = request.input or ""
     if request.instructions:
-        # Unverified: `instructions` as a create field; seen only on the Response object.
+        # Create field; with previous_response_id the earlier instructions are not carried
+        # over, so they are sent on every turn.
         body["instructions"] = request.instructions
     if request.max_output_tokens is not None:
-        # Unverified: `max_output_tokens` as a create field; seen on the Response object and
-        # as an incomplete reason.
         body["max_output_tokens"] = request.max_output_tokens
     if request.tier in WINDOW_TIERS:
         options: dict[str, Any] = {"completion_window": request.tier}
@@ -144,7 +170,16 @@ def build_body(request: TurnRequest, previous_response_id: str | None = None) ->
         body["background_options"] = options
     if previous_response_id:
         body["previous_response_id"] = previous_response_id
+    if request.tools:
+        body["tools"] = list(request.tools)
+    for key, value in request.vendor_options.items():
+        # Allowlisted at submit; setdefault keeps the broker's fields in any case.
+        body.setdefault(key, value)
     return body
+
+
+def check_vendor_options(options: dict[str, Any]) -> None:
+    check_option_keys(options, VENDOR_OPTION_KEYS, "openai vendor_options")
 
 
 class OpenAIProvider:
@@ -168,16 +203,19 @@ class OpenAIProvider:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._key.get_secret_value()}"}
 
+    def check_vendor_options(self, options: dict[str, Any]) -> None:
+        check_vendor_options(options)
+
     async def submit(self, request: TurnRequest) -> TurnHandle:
         data = await http.create(
             self._client, f"{self._base}/responses", build_body(request), self._headers()
         )
-        return TurnHandle(str(data["id"]), parse_response(data))
+        return handle_from_create(data, parse_response)
 
     async def continue_(self, previous_vendor_id: str, request: TurnRequest) -> TurnHandle:
         body = build_body(request, previous_response_id=previous_vendor_id)
         data = await http.create(self._client, f"{self._base}/responses", body, self._headers())
-        return TurnHandle(str(data["id"]), parse_response(data))
+        return handle_from_create(data, parse_response)
 
     async def fetch(self, vendor_id: str) -> TurnStatus:
         data = await http.get(

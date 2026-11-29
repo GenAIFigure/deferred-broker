@@ -6,6 +6,26 @@ Sources (checked 2026-11-28):
   https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/deferred-tier
   https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/interactions-api
   https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/interactions/developer-guide
+
+Tools and vendor options (checked 2026-11-29 on the Interactions API reference,
+https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/interactions-api):
+  ``tools`` (top level, "array (Tool)") is passed through as the caller wrote it, in the
+  Interactions format (``{"type": "function", "name", "description", "parameters"}``,
+  as in the developer guide's function calling sample). Tools, ``system_instruction``
+  and ``generation_config`` are sent again on every turn: the Deferred page says
+  turn-scoped fields "don't carry over automatically".
+
+  ``vendor_options`` keys:
+    response_format    top-level create field, JSON schema for the response
+    generation_config  object; only these keys, merged with the broker's
+                       ``max_output_tokens`` (the broker's value wins):
+      temperature, top_p, seed, stop_sequences, thinking_level ("minimal", "low",
+      "medium", "high"), thinking_summaries ("auto", "none"), tool_choice
+      (ToolChoiceConfig or ToolChoiceType; the reference lists it inside
+      GenerationConfig, not at the top level)
+  Every other key is refused, so the broker's own fields (model, input, background,
+  store, service_tier, stream, previous_interaction_id, continuation_token,
+  system_instruction, generation_config.max_output_tokens) cannot be overridden.
 """
 
 from __future__ import annotations
@@ -22,11 +42,14 @@ from pydantic import SecretStr
 from deferred_broker.logging import get_logger, sanitise
 from deferred_broker.providers import http
 from deferred_broker.providers.base import (
+    ProviderError,
     ToolCall,
     TurnHandle,
     TurnRequest,
     TurnStatus,
     Usage,
+    check_option_keys,
+    handle_from_create,
 )
 from deferred_broker.states import JobState
 
@@ -35,6 +58,20 @@ log = get_logger(__name__)
 DEFAULT_BASE_URL = "https://aiplatform.googleapis.com/v1"
 # Unverified: the OAuth scope; the docs show `gcloud auth print-access-token`, which uses it.
 ADC_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
+
+# Create fields a caller may add through vendor_options; see the module docstring.
+VENDOR_OPTION_KEYS = frozenset({"generation_config", "response_format"})
+GENERATION_CONFIG_KEYS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "seed",
+        "stop_sequences",
+        "thinking_level",
+        "thinking_summaries",
+        "tool_choice",
+    }
+)
 
 STATUS_MAP: dict[str, JobState] = {
     "queued": JobState.QUEUED,
@@ -52,12 +89,24 @@ class TokenSource(Protocol):
     async def token(self) -> str: ...
 
 
+# Raised before any request exists, so the vendor cannot have seen or billed anything.
+NOT_SENT = "nothing was sent to the vendor"
+
+
 class StaticToken:
     def __init__(self, token: SecretStr) -> None:
         self._token = token
 
     async def token(self) -> str:
-        return self._token.get_secret_value()
+        value = self._token.get_secret_value()
+        # A header value with spaces or control characters would fail inside httpx,
+        # where it reads like a send error with an unknown outcome.
+        if not value or not all("!" <= c <= "~" for c in value):
+            raise ProviderError(
+                "GOOGLE_ACCESS_TOKEN is not a usable bearer token (empty, or holds spaces, "
+                f"control or non-ASCII characters); {NOT_SENT}"
+            )
+        return value
 
 
 class AdcToken:
@@ -79,8 +128,17 @@ class AdcToken:
         async with self._lock:
             if not self._credentials.valid:
                 request = self._transport.Request()
-                await asyncio.to_thread(self._credentials.refresh, request)
-            return str(self._credentials.token)
+                try:
+                    await asyncio.to_thread(self._credentials.refresh, request)
+                except Exception as exc:
+                    # Only the type: google-auth messages can quote credential details.
+                    raise ProviderError(
+                        f"Google ADC token refresh failed ({type(exc).__name__}); {NOT_SENT}"
+                    ) from exc
+            token = self._credentials.token
+            if not token:
+                raise ProviderError(f"Google ADC returned no access token; {NOT_SENT}")
+            return str(token)
 
 
 def _int(value: Any) -> int:
@@ -174,14 +232,33 @@ def build_body(request: TurnRequest, previous_interaction_id: str | None = None)
     if request.continuation_token is not None:
         body["continuation_token"] = request.continuation_token
     if request.instructions:
-        # Unverified: system_instruction as a plain string; the docs name the field only.
+        # The reference types system_instruction as a string (checked 2026-11-29).
         body["system_instruction"] = request.instructions
+    options = dict(request.vendor_options)
+    generation: dict[str, Any] = dict(options.pop("generation_config", None) or {})
     if request.max_output_tokens is not None:
-        # Unverified: max_output_tokens inside generation_config.
-        body["generation_config"] = {"max_output_tokens": request.max_output_tokens}
+        # The reference lists max_output_tokens inside GenerationConfig (checked 2026-11-29).
+        generation["max_output_tokens"] = request.max_output_tokens
+    if generation:
+        body["generation_config"] = generation
     if previous_interaction_id:
         body["previous_interaction_id"] = previous_interaction_id
+    if request.tools:
+        body["tools"] = list(request.tools)
+    for key, value in options.items():
+        # Allowlisted at submit; setdefault keeps the broker's fields in any case.
+        body.setdefault(key, value)
     return body
+
+
+def check_vendor_options(options: dict[str, Any]) -> None:
+    check_option_keys(options, VENDOR_OPTION_KEYS, "google vendor_options")
+    generation = options.get("generation_config")
+    if generation is None:
+        return
+    if not isinstance(generation, dict):
+        raise ValueError("google vendor_options generation_config must be an object")
+    check_option_keys(generation, GENERATION_CONFIG_KEYS, "google vendor_options generation_config")
 
 
 class GoogleProvider:
@@ -210,16 +287,19 @@ class GoogleProvider:
     def _url(self, vendor_id: str, suffix: str = "") -> str:
         return f"{self._root}/{quote(vendor_id, safe='')}{suffix}"
 
+    def check_vendor_options(self, options: dict[str, Any]) -> None:
+        check_vendor_options(options)
+
     async def submit(self, request: TurnRequest) -> TurnHandle:
         data = await http.create(
             self._client, self._root, build_body(request), await self._headers()
         )
-        return TurnHandle(str(data["id"]), parse_interaction(data))
+        return handle_from_create(data, parse_interaction)
 
     async def continue_(self, previous_vendor_id: str, request: TurnRequest) -> TurnHandle:
         body = build_body(request, previous_interaction_id=previous_vendor_id)
         data = await http.create(self._client, self._root, body, await self._headers())
-        return TurnHandle(str(data["id"]), parse_interaction(data))
+        return handle_from_create(data, parse_interaction)
 
     async def fetch(self, vendor_id: str) -> TurnStatus:
         data = await http.get(self._client, self._url(vendor_id), await self._headers())

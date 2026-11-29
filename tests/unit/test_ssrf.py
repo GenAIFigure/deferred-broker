@@ -260,3 +260,110 @@ async def test_vetted_client_really_uses_the_vetting_backend(monkeypatch):
     assert seen == [("hooks.example.com", 443)]
     assert inner.log[0] == ("tcp", "93.184.216.34:443")
     await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://8.8.8.8/hook\u0001x",  # urlsplit accepts it; httpx refuses to build it
+        "https://hooks.example.com/a\nb",
+        "https://hooks.example.com/\u0085",  # C1 control
+        "https://hooks.example.com/\x7f",
+    ],
+)
+def test_control_characters_rejected(url):
+    with pytest.raises(WebhookURLError, match="control characters"):
+        check_shape(url, settings())
+
+
+def test_url_httpx_cannot_parse_rejected():
+    # A zero-width space is no control character and urlsplit accepts it; httpx's IDNA does not.
+    with pytest.raises(WebhookURLError, match="invalid URL: Invalid IDNA hostname"):
+        check_shape("https://exa\u200bmple.com/", settings())
+
+
+def test_vetted_client_refuses_a_pool_without_the_vetting_backend(monkeypatch):
+    class IgnoresBackend(httpcore.AsyncConnectionPool):
+        # Stands in for a future httpcore that drops or renames the backend argument.
+        def __init__(self, *args, network_backend=None, **kwargs):
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpcore, "AsyncConnectionPool", IgnoresBackend)
+    with pytest.raises(RuntimeError, match="vetting network backend"):
+        vetted_client(settings(), resolver_for(["93.184.216.34"]), RecordingBackend(OK))
+
+
+def test_vetted_client_refuses_a_transport_without_a_pool(monkeypatch):
+    class NoPool(httpx.AsyncHTTPTransport):
+        # Stands in for a future httpx that keeps the pool under another name.
+        def __setattr__(self, name, value):
+            object.__setattr__(self, "_renamed" if name == "_pool" else name, value)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", NoPool)
+    with pytest.raises(RuntimeError, match="no httpcore connection pool"):
+        vetted_client(settings(), resolver_for(["93.184.216.34"]), RecordingBackend(OK))
+
+
+ALWAYS_BLOCKED = [
+    "169.254.169.254",  # cloud instance metadata (AWS, GCP, Azure)
+    "169.254.0.1",
+    "fe80::1",
+    "::ffff:169.254.169.254",  # IPv4-mapped
+    "64:ff9b::a9fe:a9fe",  # NAT64 well-known prefix
+    "::169.254.169.254",  # IPv4-compatible
+    "2002:a9fe:a9fe::1",  # 6to4
+    "fd00:ec2::254",  # AWS metadata over IPv6
+]
+
+
+@pytest.mark.parametrize("address", ALWAYS_BLOCKED)
+async def test_link_local_stays_blocked_with_allow_private(address):
+    s = settings(BROKER_WEBHOOK_ALLOW_PRIVATE="true", BROKER_WEBHOOK_ALLOW_HTTP="true")
+    host = f"[{address}]" if ":" in address else address
+    with pytest.raises(WebhookURLError, match=r"link-local|metadata"):
+        check_shape(f"http://{host}/hook", s)
+    with pytest.raises(WebhookURLError, match=r"link-local|metadata"):
+        await validate_url("http://meta.example/hook", s, resolver_for([address]))
+
+
+async def test_link_local_blocked_at_connect_with_allow_private():
+    backend = VettingBackend(resolver_for(["169.254.169.254"]), allow_private=True)
+    with pytest.raises(httpcore.ConnectError):
+        await backend.connect_tcp("meta.example", 80)
+
+
+async def test_allow_private_still_reaches_private_and_loopback():
+    s = settings(BROKER_WEBHOOK_ALLOW_PRIVATE="true")
+    for address in ["127.0.0.1", "192.168.65.254", "172.17.0.1", "fd00::1"]:
+        await validate_url("https://local.example/", s, resolver_for([address]))
+
+
+MORE_ALWAYS_BLOCKED = [
+    "::ffff:0:a9fe:a9fe",  # IPv4-translated (SIIT)
+    "64:ff9b:1:a9fe:a9:fe00::",  # NAT64 local-use range
+    "2001:0:4136:e378:8000:63bf:5601:5601",  # Teredo, client 169.254.169.254
+    "100.100.100.200",  # Alibaba Cloud metadata
+    "168.63.129.16",  # Azure wireserver
+    "::ffff:168.63.129.16",
+]
+
+
+@pytest.mark.parametrize("address", MORE_ALWAYS_BLOCKED)
+async def test_other_metadata_forms_blocked_in_both_modes(address):
+    host = f"[{address}]" if ":" in address else address
+    for env in ({}, {"BROKER_WEBHOOK_ALLOW_PRIVATE": "true"}):
+        s = settings(**env)
+        with pytest.raises(WebhookURLError):
+            check_shape(f"https://{host}/hook", s)
+        with pytest.raises(WebhookURLError):
+            await validate_url("https://meta.example/hook", s, resolver_for([address]))
+
+
+async def test_public_targets_still_allowed():
+    for address in ["8.8.8.8", "2001:4860:4860::8888"]:
+        await validate_url("https://ok.example/hook", settings(), resolver_for([address]))
+    # Default mode refuses every 6to4 and NAT64 address; with the local-test flag,
+    # forms that carry a public IPv4 address pass.
+    s = settings(BROKER_WEBHOOK_ALLOW_PRIVATE="true")
+    for address in ["2002:808:808::1", "64:ff9b::808:808", "::ffff:8.8.8.8"]:
+        await validate_url("https://ok.example/hook", s, resolver_for([address]))

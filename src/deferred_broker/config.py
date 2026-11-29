@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 from collections.abc import Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator
+
+WHSEC_PREFIX = "whsec_"
+
+
+def webhook_key(secret: str) -> bytes:
+    """HMAC key of a webhook secret: base64 after ``whsec_``, else the raw UTF-8 bytes."""
+    if secret.startswith(WHSEC_PREFIX):
+        return base64.b64decode(secret[len(WHSEC_PREFIX) :], validate=True)
+    return secret.encode()
 
 
 class Settings(BaseModel):
     """Runtime configuration. Field aliases are the environment variable names."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="ignore", frozen=True)
+    # hide_input_in_errors: a rejected value (a secret, for example) never shows in the error.
+    model_config = ConfigDict(
+        populate_by_name=True, extra="ignore", frozen=True, hide_input_in_errors=True
+    )
 
     api_token: SecretStr = Field(alias="BROKER_API_TOKEN")
     db_path: str = Field(default="broker.db", alias="BROKER_DB_PATH")
@@ -38,6 +52,8 @@ class Settings(BaseModel):
     )
     poll_concurrency: int = Field(default=8, ge=1, alias="BROKER_POLL_CONCURRENCY")
     poll_max_not_found: int = Field(default=5, ge=1, alias="BROKER_POLL_MAX_NOT_FOUND")
+    # 200 failures at the 900 s cap (jittered to 450 to 900 s) is one to two days of polling.
+    poll_max_fetch_failures: int = Field(default=200, ge=1, alias="BROKER_POLL_MAX_FETCH_FAILURES")
     overdue_grace_seconds: float = Field(default=1800.0, ge=0, alias="BROKER_OVERDUE_GRACE_SECONDS")
 
     webhook_secret: SecretStr | None = Field(default=None, alias="BROKER_WEBHOOK_SECRET")
@@ -69,13 +85,46 @@ class Settings(BaseModel):
             raise ValueError("BROKER_API_TOKEN must be at least 16 characters")
         return value
 
+    @field_validator("webhook_secret", "openai_webhook_secret")
+    @classmethod
+    def _webhook_secret_decodes(
+        cls, value: SecretStr | None, info: ValidationInfo
+    ) -> SecretStr | None:
+        # Checked at startup so signing and verifying can never fail later on a bad key.
+        # The value stays out of the message.
+        if value is None or not value.get_secret_value().startswith(WHSEC_PREFIX):
+            return value
+        name = cls.model_fields[str(info.field_name)].alias
+        try:
+            key = webhook_key(value.get_secret_value())
+        except (binascii.Error, ValueError):
+            raise ValueError(
+                f"{name} starts with whsec_ but the rest is not valid base64"
+            ) from None
+        if not key:
+            raise ValueError(f"{name} starts with whsec_ but holds no key bytes")
+        return value
+
     @field_validator("webhook_allowed_ports", mode="before")
     @classmethod
     def _parse_ports(cls, value: object) -> object:
         if isinstance(value, str):
             parts = [p.strip() for p in value.split(",") if p.strip()]
+            if not all(p.isdigit() and 1 <= int(p) <= 65535 for p in parts):
+                # The value stays out of the message, like every configuration error.
+                raise ValueError(
+                    "BROKER_WEBHOOK_ALLOWED_PORTS must be comma-separated ports from 1 to 65535"
+                )
             return frozenset(int(p) for p in parts) if parts else None
         return value
+
+    @field_validator("log_level")
+    @classmethod
+    def _known_log_level(cls, value: str) -> str:
+        level = value.strip().upper()
+        if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+            raise ValueError("BROKER_LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR or CRITICAL")
+        return level
 
     @field_validator(
         "openai_api_key",

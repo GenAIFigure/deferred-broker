@@ -387,3 +387,34 @@ async def test_slow_receiver_does_not_hold_up_other_deliveries(make_settings):
         loop.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await loop
+
+
+async def test_payload_carries_metadata_and_deadline_missed(make_settings):
+    clock = Clock()
+    capture = Capture([200])
+    hook = httpx.AsyncClient(transport=httpx.MockTransport(capture))
+    async with running(
+        hook_settings(make_settings),
+        providers={"fake": FakeProvider(speed=1, clock=clock)},
+        clock=clock,
+        webhook_client=hook,
+    ) as (client, app):
+        for deadline_hours, missed in ((0.01, True), (24, False)):
+            body = {
+                "provider": "fake",
+                "model": "fake-ok",
+                "input": "hello",
+                "tier": "soonest",
+                "deadline_hours": deadline_hours,  # 36 s: the fake needs 300 s
+                "webhook_url": "https://hooks.example.com/broker",
+                "metadata": {"ticket": "OPS-12"},
+            }
+            response = await client.post("/jobs", json=body, headers=AUTH)
+            assert response.status_code == 202, response.text
+            for _ in range(30):
+                clock.advance(60)
+                await app.state.poller.run_once()
+            await app.state.webhooks.run_once()
+            summary = json.loads(capture.requests[-1].content)["summary"]
+            assert summary["metadata"] == {"ticket": "OPS-12"}
+            assert summary["deadline_missed"] is missed

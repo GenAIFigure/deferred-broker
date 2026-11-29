@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Protocol
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Protocol
 
 from deferred_broker.states import JobState
 
@@ -72,6 +73,10 @@ class TurnRequest:
     tool_results: tuple[ToolResult, ...] = ()
     continuation_id: str | None = None  # OpenAI queue priority hint, one per job
     continuation_token: str | None = None  # Google resume of requires_continuation
+    # Tool declarations in the vendor's own format, sent on every turn of the job.
+    tools: tuple[dict[str, Any], ...] = ()
+    # Extra request fields, already checked against the adapter's allowlist.
+    vendor_options: dict[str, Any] = field(default_factory=dict)
 
 
 class ProviderError(Exception):
@@ -95,12 +100,50 @@ class ProviderError(Exception):
         self.outcome_unknown = outcome_unknown
 
 
+def handle_from_create(
+    data: dict[str, Any], parse: Callable[[dict[str, Any]], TurnStatus]
+) -> TurnHandle:
+    """Turn a 2xx create answer into a handle.
+
+    The vendor answered, so it may have started a billed turn. An answer without an
+    id, or one that cannot be parsed, is reported as outcome unknown instead of
+    leaving the turn in ``submitting``.
+    """
+    vendor_id = data.get("id")
+    if not isinstance(vendor_id, str) or not vendor_id:
+        raise ProviderError(
+            "create answered without an id; outcome unknown, check the vendor console",
+            outcome_unknown=True,
+        )
+    try:
+        status = parse(data)
+    except Exception as exc:
+        raise ProviderError(
+            f"create answer for vendor id {vendor_id} could not be parsed "
+            f"({type(exc).__name__}); outcome unknown, check the vendor console",
+            outcome_unknown=True,
+        ) from exc
+    return TurnHandle(vendor_id, status)
+
+
+def check_option_keys(options: dict[str, Any], allowed: frozenset[str], where: str) -> None:
+    """Raise ``ValueError`` naming the allowed keys when ``options`` has any other key."""
+    unknown = sorted(set(options) - allowed)
+    if unknown:
+        names = ", ".join(sorted(allowed)) or "none"
+        raise ValueError(f"{where} does not accept {', '.join(unknown)}; allowed: {names}")
+
+
 class Provider(Protocol):
     name: str
     tiers: tuple[str, ...]
     supports_followups: bool
     # Divides poll delays and overdue limits. 1.0 for real vendors.
     time_scale: float
+
+    def check_vendor_options(self, options: dict[str, Any]) -> None:
+        """Raise ``ValueError`` when ``options`` holds a key outside the allowlist."""
+        ...
 
     async def submit(self, request: TurnRequest) -> TurnHandle: ...
 

@@ -17,6 +17,7 @@ import asyncio
 import ipaddress
 import socket
 import ssl
+import unicodedata
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -68,6 +69,51 @@ def blocked_class(ip: IPAddress) -> str | None:
     return None
 
 
+_NAT64_WKP = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+_SIX_TO_FOUR = ipaddress.ip_network("2002::/16")
+_SIIT = ipaddress.ip_network("::ffff:0:0:0/96")  # IPv4-translated (RFC 2765)
+# NAT64 local-use prefix (RFC 8215): the IPv4 position depends on the prefix length
+# the operator chose, so the whole range is refused.
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+# Cloud metadata services outside link-local: AWS over IPv6 (a ULA address),
+# Alibaba Cloud (CGNAT range) and the Azure wireserver (a global address).
+_METADATA = frozenset(
+    ipaddress.ip_address(a) for a in ("fd00:ec2::254", "100.100.100.200", "168.63.129.16")
+)
+
+
+def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    """The IPv4 address carried by a mapped, compatible, NAT64 or 6to4 IPv6 address."""
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip in _NAT64_WKP or ip in _SIIT or (ip in _IPV4_COMPATIBLE and int(ip) > 1):
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if ip in _SIX_TO_FOUR:
+        return ip.sixtofour
+    if ip.teredo is not None:
+        return ip.teredo[1]  # the client address, already de-obfuscated
+    return None
+
+
+def always_blocked(ip: IPAddress) -> str | None:
+    """Targets refused even with BROKER_WEBHOOK_ALLOW_PRIVATE.
+
+    Link-local, which holds the cloud instance metadata service (169.254.169.254), also
+    inside IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 well-known, 6to4 and
+    Teredo addresses; the NAT64 local-use range; and the metadata addresses in _METADATA.
+    """
+    if ip in _METADATA:
+        return "cloud metadata"
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64_LOCAL:
+            return "NAT64 local-use"
+        inner = _embedded_ipv4(ip)
+        if inner is not None and (inner.is_link_local or inner in _METADATA):
+            return "link-local or metadata (embedded IPv4)"
+    return "link-local" if ip.is_link_local else None
+
+
 def blocked_reason(ip: IPAddress) -> str | None:
     """Return why ``ip`` is not a public unicast address, with the address, or None."""
     kind = blocked_class(ip)
@@ -97,7 +143,13 @@ class Target:
 
 
 def check_shape(url: str, settings: Settings) -> Target:
-    """Validate a webhook URL without DNS. Raises WebhookURLError."""
+    """Validate a webhook URL without DNS. Raises WebhookURLError.
+
+    The URL must also parse for httpx, which sends it: a URL that only
+    ``urlsplit`` accepts would fail at every delivery attempt instead of at submit.
+    """
+    if any(unicodedata.category(c) == "Cc" for c in url):
+        raise WebhookURLError("webhook_url must not contain control characters")
     try:
         parts = urlsplit(url)
         port = parts.port
@@ -118,10 +170,18 @@ def check_shape(url: str, settings: Settings) -> Target:
     if allowed is not None and port not in allowed:
         raise WebhookURLError(f"port {port} is not in BROKER_WEBHOOK_ALLOWED_PORTS")
     literal = _literal_ip(host)
-    if literal is not None and not settings.webhook_allow_private:
-        reason = blocked_reason(literal)
+    if literal is not None:
+        always = always_blocked(literal)
+        if always:
+            raise WebhookURLError(f"webhook_url points to a {always} address {literal}")
+        reason = None if settings.webhook_allow_private else blocked_reason(literal)
         if reason:
             raise WebhookURLError(f"webhook_url points to a {reason}")
+    # Last, so the specific messages above win for URLs both parsers reject.
+    try:
+        httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise WebhookURLError(f"invalid URL: {exc}") from exc
     return Target(scheme, host, port)
 
 
@@ -146,20 +206,19 @@ async def vet_host(host: str, port: int, resolver: Resolver, allow_private: bool
             raise WebhookURLError(f"cannot resolve {host!r}") from exc
     if not addresses:
         raise WebhookURLError(f"{host!r} resolves to no address")
-    if not allow_private:
-        for address in addresses:
-            ip = ipaddress.ip_address(address.split("%")[0])
-            kind = blocked_class(ip)
-            if kind is None:
-                continue
-            if literal is not None:
-                raise WebhookURLError(f"{host!r} is a {kind} address")
-            # The resolved address stays out of the message: it would map internal names.
-            log.debug(
-                "webhook host resolves to a blocked address",
-                extra={"host": host, "address": str(ip)},
-            )
-            raise WebhookURLError(f"{host!r} resolves to a {kind} address")
+    for address in addresses:
+        ip = ipaddress.ip_address(address.split("%")[0])
+        kind = always_blocked(ip) or (None if allow_private else blocked_class(ip))
+        if kind is None:
+            continue
+        if literal is not None:
+            raise WebhookURLError(f"{host!r} is a {kind} address")
+        # The resolved address stays out of the message: it would map internal names.
+        log.debug(
+            "webhook host resolves to a blocked address",
+            extra={"host": host, "address": str(ip)},
+        )
+        raise WebhookURLError(f"{host!r} resolves to a {kind} address")
     return addresses
 
 
@@ -217,6 +276,22 @@ class VettingBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
+def check_vetting_pool(transport: httpx.AsyncHTTPTransport, backend: VettingBackend) -> None:
+    """Fail at startup if the transport would not connect through ``backend``.
+
+    Both attributes are private to httpx and httpcore (pinned below the next
+    httpx minor in pyproject.toml). If a release renames or ignores them,
+    deliveries would bypass the vetting backend, so the broker refuses to start.
+    """
+    pool = getattr(transport, "_pool", None)
+    if not isinstance(pool, httpcore.AsyncConnectionPool):
+        raise RuntimeError("webhook transport has no httpcore connection pool; SSRF guard inactive")
+    if getattr(pool, "_network_backend", None) is not backend:
+        raise RuntimeError(
+            "webhook connection pool does not use the vetting network backend; SSRF guard inactive"
+        )
+
+
 def vetted_client(
     settings: Settings,
     resolver: Resolver = system_resolver,
@@ -227,12 +302,15 @@ def vetted_client(
     transport = httpx.AsyncHTTPTransport(trust_env=False, retries=0)
     # httpx has no public hook for the network backend, so the pool is replaced
     # with an equivalent one that uses the vetting backend.
-    transport._pool = httpcore.AsyncConnectionPool(
+    backend = VettingBackend(resolver, settings.webhook_allow_private, inner)
+    pool = httpcore.AsyncConnectionPool(
         ssl_context=ssl_context or httpx.create_ssl_context(trust_env=False),
         max_connections=10,
         max_keepalive_connections=0,
-        network_backend=VettingBackend(resolver, settings.webhook_allow_private, inner),
+        network_backend=backend,
     )
+    transport._pool = pool
+    check_vetting_pool(transport, backend)
     return httpx.AsyncClient(
         transport=transport,
         timeout=httpx.Timeout(settings.webhook_timeout_seconds),

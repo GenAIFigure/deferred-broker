@@ -41,15 +41,24 @@ def vendor_error(response: httpx.Response, action: str) -> ProviderError:
     )
 
 
-def json_body(response: httpx.Response, action: str) -> dict[str, Any]:
+def json_body(response: httpx.Response, action: str, *, created: bool = False) -> dict[str, Any]:
+    """Parse a vendor answer. ``created``: a 2xx to a create may mean a started job."""
     if response.status_code >= 400:
         raise vendor_error(response, action)
     try:
         data = response.json()
     except ValueError as exc:
-        raise ProviderError(f"{action} failed, response is not JSON") from exc
+        raise ProviderError(
+            f"{action} failed, response is not JSON"
+            + ("; outcome unknown, check the vendor console" if created else ""),
+            outcome_unknown=created,
+        ) from exc
     if not isinstance(data, dict):
-        raise ProviderError(f"{action} failed, unexpected response shape")
+        raise ProviderError(
+            f"{action} failed, unexpected response shape"
+            + ("; outcome unknown, check the vendor console" if created else ""),
+            outcome_unknown=created,
+        )
     return data
 
 
@@ -76,7 +85,7 @@ async def create(
         if response.status_code == 429 and not last:
             await asyncio.sleep(CREATE_BACKOFF_SECONDS * attempt)
             continue
-        return json_body(response, "create")
+        return json_body(response, "create", created=True)
     raise AssertionError("unreachable")
 
 

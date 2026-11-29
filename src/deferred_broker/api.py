@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
@@ -18,14 +21,36 @@ from deferred_broker.config import Settings
 from deferred_broker.logging import sanitise
 from deferred_broker.poller import JobLocks, Poller
 from deferred_broker.pricing import PriceTable, money
-from deferred_broker.providers.base import Provider, ProviderError, ToolResult, TurnRequest
+from deferred_broker.providers.base import (
+    Provider,
+    ProviderError,
+    ToolResult,
+    TurnHandle,
+    TurnRequest,
+)
 from deferred_broker.ssrf import Resolver, WebhookURLError, validate_url
 from deferred_broker.states import CANCELLABLE, CONTINUABLE, JobState
-from deferred_broker.store import Job, Store, Turn
+from deferred_broker.store import (
+    BilledTurn,
+    Job,
+    JobSummary,
+    Store,
+    Turn,
+    deadline_missed,
+    deadline_missed_by,
+)
 from deferred_broker.tiers import NoTierFits, choose, estimate_tokens, find_tier
 
 ProviderName = Literal["openai", "google", "fake"]
 IDEMPOTENCY_KEY_MAX = 255
+# Total time a vendor create may take. httpx timeouts apply per read, so without
+# this a slow vendor could hold a submit (and the job's lock) open for hours.
+CREATE_CALL_LIMIT_SECONDS = 150.0
+# Total time a vendor cancel may take; the job's lock is held meanwhile.
+CANCEL_CALL_LIMIT_SECONDS = 30.0
+LIST_LIMIT_DEFAULT = 50
+LIST_LIMIT_MAX = 200
+MAX_TOOLS = 128
 
 public = APIRouter()
 router = APIRouter(dependencies=[Depends(check_bearer)])
@@ -45,6 +70,10 @@ class SubmitJob(BaseModel):
     max_output_tokens: int | None = Field(default=None, ge=1)
     webhook_url: str | None = Field(default=None, max_length=2048)
     metadata: dict[str, str] = Field(default_factory=dict)
+    # Vendor tool declarations and extra request fields, in the vendor's own format.
+    # Only for a fixed provider; vendor_options keys are allowlisted per adapter.
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=MAX_TOOLS)
+    vendor_options: dict[str, Any] | None = None
 
     @field_validator("metadata")
     @classmethod
@@ -98,14 +127,96 @@ def _locks(request: Request) -> JobLocks:
 
 
 def _vendor_http_error(exc: ProviderError) -> HTTPException:
+    if exc.status_code == 429 and not exc.outcome_unknown:
+        return HTTPException(
+            status_code=429,
+            detail=(
+                "the vendor queue or rate limit is full; retry later "
+                f"(vendor answer: {exc.message})"
+            ),
+        )
     if exc.status_code in (400, 404, 422):
         return HTTPException(status_code=422, detail=f"vendor rejected the request: {exc.message}")
     return HTTPException(status_code=502, detail=exc.message)
 
 
+def _definite_refusal(exc: ProviderError) -> bool:
+    """The vendor answered 4xx, so it did not start the turn."""
+    return not exc.outcome_unknown and exc.status_code is not None and 400 <= exc.status_code < 500
+
+
+async def _vendor_create(call: Awaitable[TurnHandle]) -> TurnHandle:
+    try:
+        async with asyncio.timeout(CREATE_CALL_LIMIT_SECONDS):
+            return await call
+    except TimeoutError as exc:
+        raise ProviderError(
+            f"vendor create did not answer within {CREATE_CALL_LIMIT_SECONDS:.0f} s; "
+            "outcome unknown, check the vendor console",
+            outcome_unknown=True,
+        ) from exc
+    except ProviderError:
+        raise
+    except Exception as exc:
+        # An adapter bug or an unexpected answer. Only the type name is shown, because
+        # the exception text could hold request data.
+        raise ProviderError(
+            f"vendor create failed with {type(exc).__name__}; "
+            "outcome unknown, check the vendor console",
+            outcome_unknown=True,
+        ) from exc
+
+
+def _check_max_output(settings: Settings, requested: int | None) -> None:
+    cap = settings.max_output_tokens
+    if requested is not None and requested > cap:
+        raise HTTPException(
+            422,
+            f"max_output_tokens {requested} is above the cap set by "
+            f"BROKER_MAX_OUTPUT_TOKENS ({cap}); send at most {cap} or raise the variable",
+        )
+
+
 def _max_output(settings: Settings, requested: int | None) -> int:
     cap = settings.max_output_tokens
     return cap if requested is None else min(requested, cap)
+
+
+def _encode_cursor(job: Job) -> str:
+    raw = json.dumps([job.created_at, job.id], separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[float, str]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise HTTPException(422, "invalid cursor") from exc
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or isinstance(value[0], bool)
+        or not isinstance(value[0], int | float)
+        or not isinstance(value[1], str)
+    ):
+        raise HTTPException(422, "invalid cursor")
+    return float(value[0]), value[1]
+
+
+def _parse_states(values: list[str] | None) -> list[JobState]:
+    states: list[JobState] = []
+    for value in values or []:
+        for part in value.split(","):
+            name = part.strip()
+            if not name:
+                continue
+            try:
+                states.append(JobState(name))
+            except ValueError as exc:
+                allowed = ", ".join(s.value for s in JobState)
+                raise HTTPException(422, f"unknown state {name!r}; allowed: {allowed}") from exc
+    return states
 
 
 def turn_view(job: Job, turn: Turn, prices: PriceTable) -> dict[str, Any]:
@@ -131,9 +242,9 @@ def turn_view(job: Job, turn: Turn, prices: PriceTable) -> dict[str, Any]:
     }
 
 
-def job_view(store: Store, prices: PriceTable, job: Job) -> dict[str, Any]:
+def job_view(store: Store, prices: PriceTable, job: Job, now: float) -> dict[str, Any]:
     turns = store.turns_for_job(job.id)
-    deliveries = store.deliveries_for_job(job.id)
+    deliveries = store.deliveries_for_job(job.id) if job.webhook_url else []
     return {
         "id": job.id,
         "provider": job.provider,
@@ -141,6 +252,7 @@ def job_view(store: Store, prices: PriceTable, job: Job) -> dict[str, Any]:
         "tier": job.tier,
         "state": job.state.value,
         "overdue": bool(turns and turns[-1].overdue),
+        "deadline_missed": deadline_missed(job, turns, now),
         "decision": job.decision_reason,
         "estimated": job.estimate,
         "deadline": iso(job.deadline),
@@ -148,6 +260,8 @@ def job_view(store: Store, prices: PriceTable, job: Job) -> dict[str, Any]:
         "turns_expected": job.turns_expected,
         "max_output_tokens": job.max_output_tokens,
         "metadata": job.metadata,
+        "tools": job.tools,
+        "vendor_options": job.vendor_options,
         "created_at": iso(job.created_at),
         "updated_at": iso(job.updated_at),
         "last_error": job.last_error,
@@ -169,6 +283,26 @@ def job_view(store: Store, prices: PriceTable, job: Job) -> dict[str, Any]:
         }
         if job.webhook_url
         else None,
+    }
+
+
+def job_summary(summary: JobSummary, now: float) -> dict[str, Any]:
+    """The GET /jobs item: the job without turns and webhook deliveries."""
+    job = summary.job
+    return {
+        "id": job.id,
+        "provider": job.provider,
+        "model": job.model,
+        "tier": job.tier,
+        "state": job.state.value,
+        "overdue": summary.overdue,
+        "deadline": iso(job.deadline),
+        "deadline_missed": deadline_missed_by(job, summary.last_finished_at, now),
+        "created_at": iso(job.created_at),
+        "updated_at": iso(job.updated_at),
+        "metadata": job.metadata,
+        "last_error": job.last_error,
+        "turns": summary.turns,
     }
 
 
@@ -207,9 +341,13 @@ async def submit_job(
         existing = store.get_job_by_idempotency_key(idempotency_key)
         if existing is not None:
             response.status_code = 200
-            return job_view(store, prices, existing)
+            return job_view(store, prices, existing, now)
 
     if body.provider == "auto":
+        if body.tools is not None or body.vendor_options is not None:
+            raise HTTPException(
+                422, "tools and vendor_options are in the vendor's own format; name a provider"
+            )
         if not isinstance(body.model, dict) or not body.model:
             raise HTTPException(422, "provider auto needs model as a map {provider: model}")
         models: dict[str, str] = {p: m for p, m in body.model.items() if p in providers}
@@ -221,6 +359,11 @@ async def submit_job(
         if body.provider not in providers:
             raise HTTPException(422, f"provider {body.provider} is not configured")
         models = {str(body.provider): body.model}
+        if body.vendor_options:
+            try:
+                providers[body.provider].check_vendor_options(body.vendor_options)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
 
     if body.deadline is not None and body.deadline_hours is not None:
         raise HTTPException(422, "set deadline or deadline_hours, not both")
@@ -241,6 +384,7 @@ async def submit_job(
         except WebhookURLError as exc:
             raise HTTPException(422, f"webhook_url rejected: {exc}") from exc
 
+    _check_max_output(settings, body.max_output_tokens)
     max_output = _max_output(settings, body.max_output_tokens)
     estimate = estimate_tokens(body.input, body.instructions, max_output, body.turns_expected)
     try:
@@ -270,6 +414,8 @@ async def submit_job(
         instructions=body.instructions,
         max_output_tokens=max_output,
         continuation_id=continuation_id,
+        tools=tuple(body.tools or ()),
+        vendor_options=dict(body.vendor_options or {}),
     )
 
     estimated = decision.cost.as_dict()
@@ -294,62 +440,114 @@ async def submit_job(
         continuation_id=continuation_id,
         last_error=None,
         idempotency_key=idempotency_key,
+        tools=body.tools or None,
+        vendor_options=body.vendor_options or None,
     )
     # Recorded before the vendor call, so a stop during the call leaves a trace.
     # No await between the key lookup above and this insert, so a key is used once.
-    if idempotency_key is not None:
-        existing = store.get_job_by_idempotency_key(idempotency_key)
-        if existing is not None:
-            response.status_code = 200
-            return job_view(store, prices, existing)
-    store.insert_job(job)
-    turn = store.insert_turn(
-        job_id,
-        1,
-        decision.tier.target_hours,
-        now,
-        state=JobState.SUBMITTING,
-        max_output_tokens=max_output,
-    )
+    # Job and first turn are written together: no job without its turn.
+    existing = None
+    with store.transaction():
+        if idempotency_key is not None:
+            existing = store.get_job_by_idempotency_key(idempotency_key)
+        if existing is None:
+            store.insert_job(job)
+            turn = store.insert_turn(
+                job_id,
+                1,
+                decision.tier.target_hours,
+                now,
+                state=JobState.SUBMITTING,
+                max_output_tokens=max_output,
+            )
+    if existing is not None:
+        response.status_code = 200
+        return job_view(store, prices, existing, now)
     try:
-        handle = await provider.submit(turn_request)
+        handle = await _vendor_create(provider.submit(turn_request))
     except ProviderError as exc:
         failed_at = _clock(request)
         error = sanitise(exc.message)
-        store.update_turn(
-            turn.id,
-            state=JobState.FAILED,
-            error=error,
-            finished_at=failed_at,
-            updated_at=failed_at,
-        )
-        store.set_job_state(job_id, JobState.FAILED, failed_at, error)
+        with store.transaction():
+            store.update_turn(
+                turn.id,
+                state=JobState.FAILED,
+                error=error,
+                finished_at=failed_at,
+                updated_at=failed_at,
+            )
+            store.set_job_state(job_id, JobState.FAILED, failed_at, error)
+            if _definite_refusal(exc):
+                # The vendor started nothing, so a retry with the same key may submit
+                # again. The failed job stays on record without the key.
+                store.release_idempotency_key(job_id)
         raise _vendor_http_error(exc) from exc
 
-    store.update_turn(turn.id, state=JobState.QUEUED)
-    store.set_job_state(job_id, JobState.QUEUED, _clock(request))
-    _start_turn(request, turn, provider, handle.vendor_id, handle.status)
-    return job_view(store, prices, _load_job(store, job_id))
+    with store.transaction():
+        store.update_turn(turn.id, state=JobState.QUEUED)
+        store.set_job_state(job_id, JobState.QUEUED, _clock(request))
+        _start_turn(request, turn, provider, handle.vendor_id, handle.status)
+    return job_view(store, prices, _load_job(store, job_id), _clock(request))
 
 
 def _start_turn(
     request: Request, turn: Turn, provider: Provider, vendor_id: str, status: Any
 ) -> None:
+    """Record the vendor id, schedule the first poll and apply the create status.
+
+    Callers hold the job's lock and run this inside ``store.transaction()``.
+    """
     store: Store = request.app.state.store
     poller: Poller = request.app.state.poller
-    store.update_turn(turn.id, vendor_id=vendor_id, vendor_status=status.vendor_status)
-    fresh = store.get_turn(turn.id)
-    assert fresh is not None
-    poller.schedule(fresh, provider)
-    fresh = store.get_turn(turn.id)
-    assert fresh is not None
-    poller.apply(fresh, status)
+    with store.transaction():
+        store.update_turn(turn.id, vendor_id=vendor_id, vendor_status=status.vendor_status)
+        fresh = store.get_turn(turn.id)
+        assert fresh is not None
+        poller.schedule(fresh, provider)
+        fresh = store.get_turn(turn.id)
+        assert fresh is not None
+        poller.apply(fresh, status)
+
+
+@router.get("/jobs")
+async def list_jobs(
+    request: Request,
+    state: Annotated[list[str] | None, Query()] = None,
+    provider: ProviderName | None = None,
+    created_after: AwareDatetime | None = None,
+    created_before: AwareDatetime | None = None,
+    limit: int = Query(default=LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
+    cursor: str | None = Query(default=None, max_length=512),
+) -> dict[str, Any]:
+    """Jobs newest first, without turns and webhook deliveries.
+
+    ``state`` may repeat or hold a comma list. ``created_after`` is inclusive and
+    ``created_before`` exclusive. ``next_cursor`` is opaque; pass it as ``cursor``
+    with the same filters for the next page, ``null`` on the last page.
+    """
+    store: Store = request.app.state.store
+    states = _parse_states(state)
+    after = _decode_cursor(cursor) if cursor is not None else None
+    rows = store.list_jobs(
+        states=states,
+        provider=provider,
+        created_after=created_after.timestamp() if created_after is not None else None,
+        created_before=created_before.timestamp() if created_before is not None else None,
+        after=after,
+        limit=limit + 1,
+    )
+    page, more = rows[:limit], len(rows) > limit
+    now = _clock(request)
+    return {
+        "jobs": [job_summary(r, now) for r in page],
+        "next_cursor": _encode_cursor(page[-1].job) if more else None,
+    }
 
 
 @router.get("/jobs/{job_id}")
 async def get_job(job_id: str, request: Request) -> dict[str, Any]:
     _, store, _, prices = _state(request)
-    return job_view(store, prices, _load_job(store, job_id))
+    return job_view(store, prices, _load_job(store, job_id), _clock(request))
 
 
 @router.post("/jobs/{job_id}/cancel")
@@ -369,7 +567,14 @@ async def _cancel(job_id: str, request: Request) -> dict[str, Any]:
     if provider is None:
         raise HTTPException(409, f"provider {job.provider} is not configured")
     try:
-        status = await provider.cancel(turn.vendor_id)
+        async with asyncio.timeout(CANCEL_CALL_LIMIT_SECONDS):
+            status = await provider.cancel(turn.vendor_id)
+    except TimeoutError as exc:
+        raise HTTPException(
+            502,
+            f"vendor cancel did not answer within {CANCEL_CALL_LIMIT_SECONDS:.0f} s; the job "
+            "is unchanged and the poller records the outcome if the vendor cancelled it",
+        ) from exc
     except ProviderError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
             raise HTTPException(409, f"vendor refused the cancel: {exc.message}") from exc
@@ -378,15 +583,17 @@ async def _cancel(job_id: str, request: Request) -> dict[str, Any]:
     fresh = store.get_turn(turn.id)
     if fresh is None or fresh.state not in CANCELLABLE:
         # The poller recorded an outcome while the cancel was in flight.
-        return job_view(store, prices, _load_job(store, job_id))
+        return job_view(store, prices, _load_job(store, job_id), _clock(request))
     if status.state in (JobState.QUEUED, JobState.IN_PROGRESS):
         # Accepted but not final yet: the poller follows it to the outcome.
-        store.update_turn(turn.id, state=JobState.CANCELLING, updated_at=_clock(request))
-        store.set_job_state(job_id, JobState.CANCELLING, _clock(request))
-        poller.schedule(fresh, provider)
+        now = _clock(request)
+        with store.transaction():
+            store.update_turn(turn.id, state=JobState.CANCELLING, updated_at=now)
+            store.set_job_state(job_id, JobState.CANCELLING, now)
+            poller.schedule(fresh, provider)
     else:
         poller.apply(fresh, status)
-    return job_view(store, prices, _load_job(store, job_id))
+    return job_view(store, prices, _load_job(store, job_id), _clock(request))
 
 
 @router.post("/jobs/{job_id}/continue", status_code=202)
@@ -400,7 +607,7 @@ async def continue_job(job_id: str, body: ContinueJob, request: Request) -> dict
 async def _continue(job_id: str, body: ContinueJob, request: Request) -> dict[str, Any]:
     settings, store, providers, prices = _state(request)
     job = _load_job(store, job_id)
-    previous = store.latest_turn(job_id)
+    previous = store.latest_vendor_turn(job_id)
     if job.state not in CONTINUABLE or previous is None or previous.vendor_id is None:
         raise HTTPException(409, f"cannot continue a job in state {job.state.value}")
     provider = providers.get(job.provider)
@@ -419,6 +626,7 @@ async def _continue(job_id: str, body: ContinueJob, request: Request) -> dict[st
     if body.tool_results and job.state is not JobState.REQUIRES_ACTION:
         raise HTTPException(409, "tool_results are accepted only in requires_action")
 
+    _check_max_output(settings, body.max_output_tokens)
     max_output = _max_output(settings, body.max_output_tokens or job.max_output_tokens)
     if resume and body.max_output_tokens is None:
         # The vendor asks for a max_output_tokens higher than the tokens generated so far:
@@ -443,29 +651,68 @@ async def _continue(job_id: str, body: ContinueJob, request: Request) -> dict[st
         tool_results=tuple(ToolResult(r.call_id, r.output) for r in body.tool_results),
         continuation_id=job.continuation_id,
         continuation_token=previous.continuation_token if resume else None,
+        # Sent again on every turn: Google does not carry turn-scoped fields over, and
+        # the OpenAI function calling guide passes tools again with previous_response_id.
+        tools=tuple(job.tools or ()),
+        vendor_options=dict(job.vendor_options or {}),
+    )
+    # Recorded before the vendor call, as on POST /jobs: a stop during the call leaves a
+    # submitting turn, which the startup sweep marks failed with a note on the job.
+    # Between the vendor answer and the vendor_id write below there is no await.
+    last = store.latest_turn(job_id)
+    assert last is not None
+    turn = store.insert_turn(
+        job_id,
+        last.seq + 1,
+        tier.target_hours,
+        _clock(request),
+        state=JobState.SUBMITTING,
+        max_output_tokens=max_output,
     )
     try:
-        handle = await provider.continue_(previous.vendor_id, turn_request)
+        handle = await _vendor_create(provider.continue_(previous.vendor_id, turn_request))
     except ProviderError as exc:
+        # The job keeps its state and can be continued again; the attempt stays on record.
+        failed_at = _clock(request)
+        store.update_turn(
+            turn.id,
+            state=JobState.FAILED,
+            error=sanitise(exc.message),
+            finished_at=failed_at,
+            updated_at=failed_at,
+        )
         raise _vendor_http_error(exc) from exc
 
     now = _clock(request)
-    store.set_job_state(job_id, JobState.QUEUED, now)
-    turn = store.insert_turn(
-        job_id, previous.seq + 1, tier.target_hours, now, max_output_tokens=max_output
-    )
-    _start_turn(request, turn, provider, handle.vendor_id, handle.status)
-    return job_view(store, prices, _load_job(store, job_id))
+    with store.transaction():
+        store.update_turn(turn.id, state=JobState.QUEUED, updated_at=now)
+        store.set_job_state(job_id, JobState.QUEUED, now)
+        _start_turn(request, turn, provider, handle.vendor_id, handle.status)
+    return job_view(store, prices, _load_job(store, job_id), _clock(request))
 
 
 @router.get("/savings")
 async def savings(request: Request, since: AwareDatetime | None = None) -> dict[str, Any]:
     _, store, _, prices = _state(request)
     start = since.timestamp() if since is not None else 0.0
+    # One query and the pricing maths in a worker thread, off the event loop.
+    totals = await asyncio.to_thread(_savings_totals, store, prices, start)
+    return {
+        "since": iso(start) if since is not None else None,
+        "price_table_date": prices.version,
+        "note": (
+            "List-price savings computed from vendor usage and the repository price table, "
+            "not from invoices. Unpriced turns are counted but excluded from the money totals."
+        ),
+        "totals": totals,
+    }
+
+
+def _savings_totals(store: Store, prices: PriceTable, start: float) -> list[dict[str, Any]]:
+    rows: list[BilledTurn] = store.billed_turns_since(start)
     groups: dict[tuple[str, str], dict[str, Any]] = {}
-    for job, turn in store.billed_turns_since(start):
-        assert turn.usage is not None and turn.finished_at is not None
-        key = (job.provider, job.tier)
+    for row in rows:
+        key = (row.provider, row.tier)
         group = groups.setdefault(
             key,
             {
@@ -479,16 +726,16 @@ async def savings(request: Request, since: AwareDatetime | None = None) -> dict[
                 "actual": Decimal(0),
             },
         )
-        group["jobs"].add(job.id)
+        group["jobs"].add(row.job_id)
         group["turns"] += 1
-        u = turn.usage
+        u = row.usage
         tokens = group["tokens"]
         tokens["input"] += u.input_tokens
         tokens["cached_input"] += u.cached_input_tokens
         tokens["output"] += u.output_tokens
         tokens["thinking"] += u.thinking_tokens
         tokens["tool_use"] += u.tool_use_tokens
-        cost = prices.cost(job.provider, job.model, job.tier, u, turn.finished_at)
+        cost = prices.cost(row.provider, row.model, row.tier, u, row.finished_at)
         if cost.standard_usd is None or cost.tier_usd is None:
             group["unpriced_turns"] += 1
             continue
@@ -510,12 +757,4 @@ async def savings(request: Request, since: AwareDatetime | None = None) -> dict[
                 "savings_usd": money(group["standard"] - group["actual"]),
             }
         )
-    return {
-        "since": iso(start) if since is not None else None,
-        "price_table_date": prices.version,
-        "note": (
-            "List-price savings computed from vendor usage and the repository price table, "
-            "not from invoices. Unpriced turns are counted but excluded from the money totals."
-        ),
-        "totals": totals,
-    }
+    return totals

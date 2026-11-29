@@ -1,0 +1,16 @@
+{
+  "id": "v1_derived_stock_price",
+  "model": "gemini-3.8-flash",
+  "status": "requires_action",
+  "service_tier": "deferred",
+  "steps": [
+    {
+      "type": "function_call",
+      "id": "fc_derived_stock_price",
+      "name": "get_stock_price",
+      "arguments": {
+        "ticker": "GOOG"
+      }
+    }
+  ]
+}

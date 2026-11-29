@@ -63,12 +63,12 @@ def test_secret_values_lists_every_secret():
         {
             "BROKER_API_TOKEN": TOKEN,
             "OPENAI_API_KEY": "sk-1",
-            "OPENAI_WEBHOOK_SECRET": "whsec_x",
+            "OPENAI_WEBHOOK_SECRET": "whsec_c2VjcmV0",
             "GOOGLE_ACCESS_TOKEN": "ya29.y",
             "BROKER_WEBHOOK_SECRET": "z",
         }
     )
-    assert set(s.secret_values()) == {TOKEN, "sk-1", "whsec_x", "ya29.y", "z"}
+    assert set(s.secret_values()) == {TOKEN, "sk-1", "whsec_c2VjcmV0", "ya29.y", "z"}
 
 
 def test_build_providers_follows_configuration():
@@ -85,3 +85,62 @@ def test_build_providers_follows_configuration():
         }
     )
     assert set(build_providers(full)) == {"openai", "google"}
+
+
+def test_max_fetch_failures_default_and_bounds():
+    assert Settings.from_env({"BROKER_API_TOKEN": TOKEN}).poll_max_fetch_failures == 200
+    custom = Settings.from_env({"BROKER_API_TOKEN": TOKEN, "BROKER_POLL_MAX_FETCH_FAILURES": "7"})
+    assert custom.poll_max_fetch_failures == 7
+    for bad in ("0", "-1", "many"):
+        with pytest.raises(ValidationError):
+            Settings.from_env({"BROKER_API_TOKEN": TOKEN, "BROKER_POLL_MAX_FETCH_FAILURES": bad})
+
+
+def test_rejected_values_are_not_echoed():
+    with pytest.raises(ValidationError) as caught:
+        Settings.from_env({"BROKER_API_TOKEN": "short-secret"})
+    assert "short-secret" not in str(caught.value)
+
+
+def test_bad_inbound_whsec_secret_fails_at_startup_without_echoing_it():
+    import pytest
+
+    from deferred_broker.config import Settings
+
+    env = {"BROKER_API_TOKEN": "t" * 32, "OPENAI_WEBHOOK_SECRET": "whsec_abcde"}
+    with pytest.raises(ValueError) as info:
+        Settings.from_env(env)
+    assert "OPENAI_WEBHOOK_SECRET" in str(info.value)
+    assert "abcde" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"BROKER_WEBHOOK_ALLOWED_PORTS": "443,s3cr3t-value"},
+        {"BROKER_WEBHOOK_ALLOWED_PORTS": "0"},
+        {"BROKER_WEBHOOK_ALLOWED_PORTS": "70000"},
+        {"BROKER_WEBHOOK_ALLOWED_PORTS": "-1"},
+        {"BROKER_LOG_LEVEL": "s3cr3t-value"},
+        {"BROKER_WEBHOOK_SECRET": "whsec_ab!!cd"},
+        {"BROKER_WEBHOOK_SECRET": "whsec_####QUJD"},
+    ],
+)
+def test_bad_values_are_refused_by_name_without_the_value(env):
+    with pytest.raises(ValueError) as info:
+        Settings.from_env({"BROKER_API_TOKEN": TOKEN, **env})
+    ((name, value),) = env.items()
+    assert name in str(info.value)
+    assert value not in str(info.value) and "s3cr3t" not in str(info.value)
+
+
+def test_ports_and_log_level_accepted():
+    s = Settings.from_env(
+        {
+            "BROKER_API_TOKEN": TOKEN,
+            "BROKER_WEBHOOK_ALLOWED_PORTS": "443, 8443",
+            "BROKER_LOG_LEVEL": "debug",
+        }
+    )
+    assert s.webhook_allowed_ports == frozenset({443, 8443})
+    assert s.log_level == "DEBUG"

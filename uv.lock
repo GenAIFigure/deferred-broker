@@ -410,7 +410,7 @@ wheels = [
 
 [[package]]
 name = "deferred-broker"
-version = "0.1.0"
+version = "1.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
@@ -438,8 +438,8 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "google-auth", extras = ["requests"], marker = "extra == 'google'", specifier = ">=2.35" },
-    { name = "httpcore", specifier = ">=1.0.7" },
-    { name = "httpx", specifier = ">=0.28" },
+    { name = "httpcore", specifier = ">=1.0.7,<1.1" },
+    { name = "httpx", specifier = ">=0.28,<0.30" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "uvicorn", specifier = ">=0.32" },
 ]

@@ -188,6 +188,8 @@ class PriceTable:
             # Unverified: thinking tokens are billed at the output rate.
             ("thinking", usage.thinking_tokens, output_rate),
             # Unverified: tool-use tokens are billed at the input rate, without discount.
+            # Checked 2026-11-29: the Deferred page lists "input, output, and thinking tokens"
+            # as discounted and the Agent Platform pricing page has no tool-use token rate.
             ("tool_use", usage.tool_use_tokens, input_rate),
         ]
         # Discount scope comes from prices.json `applies_to`.

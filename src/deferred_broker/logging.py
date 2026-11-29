@@ -111,6 +111,10 @@ def get_logger(name: str) -> logging.Logger:
     return logger
 
 
+# uvicorn configures these with plain-text handlers before it loads the app.
+_UVICORN_OWN_HANDLERS = ("uvicorn", "uvicorn.access")
+
+
 def setup_logging(level: str) -> None:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter())
@@ -120,6 +124,15 @@ def setup_logging(level: str) -> None:
     root.setLevel(level.upper())
     for name in _THIRD_PARTY:
         get_logger(name)
+    # Same JSON handler and redaction; no propagation, so no line is written twice.
+    for name in _UVICORN_OWN_HANDLERS:
+        logger = logging.getLogger(name)
+        logger.handlers = [handler]
+        logger.propagate = False
+    # uvicorn.error has no handler of its own and reaches the JSON handler through "uvicorn".
+    error_log = logging.getLogger("uvicorn.error")
+    error_log.handlers = []
+    error_log.propagate = True
     # httpx logs every request line at INFO; keep it quiet unless debugging.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)

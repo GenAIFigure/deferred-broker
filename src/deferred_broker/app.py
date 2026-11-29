@@ -86,6 +86,8 @@ def create_app(
         app.state.clock = clock
         # One process owns the database, so a job still in submitting lost its submit.
         poller.fail_stale_submits()
+        # A stop between a turn write and its job write (older versions) is repaired here.
+        poller.reconcile()
         log.info("broker started", extra={"providers": sorted(active)})
         tasks: list[asyncio.Task[None]] = []
         if background:
@@ -108,11 +110,11 @@ def create_app(
 
     app = FastAPI(
         title="deferred-broker",
-        version="0.1.0",
+        version="1.1.0",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
-        openapi_url=None,
+        openapi_url="/openapi.json",
     )
     app.add_middleware(RequestGuard, settings=settings)
     app.include_router(api.public)

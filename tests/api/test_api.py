@@ -78,6 +78,16 @@ async def test_submit_validation(make_settings, clock):
                 {**base, "tier": "2h", "webhook_url": "https://hooks.example.com/"},
                 "BROKER_WEBHOOK_SECRET",
             ),
+            ({**base, "tier": "2h", "max_output_tokens": 5000}, "BROKER_MAX_OUTPUT_TOKENS (4096)"),
+            (
+                {**base, "provider": "auto", "model": {"fake": "fake-ok"}, "tools": []},
+                "name a provider",
+            ),
+            (
+                {**base, "provider": "auto", "model": {"fake": "fake-ok"}, "vendor_options": {}},
+                "name a provider",
+            ),
+            ({**base, "tier": "2h", "vendor_options": {"temperature": 0}}, "allowed: none"),
         ]
         for body, message in cases:
             response = await client.post("/jobs", json=body, headers=AUTH)
@@ -111,16 +121,32 @@ async def test_webhook_url_checked_at_submit(make_settings, clock):
 
 async def test_max_output_tokens_capped(make_settings, clock):
     settings = make_settings(BROKER_MAX_OUTPUT_TOKENS="256")
-    async with running(settings, providers=fake(clock), clock=clock) as (client, _):
+    async with running(settings, providers=fake(clock), clock=clock) as (client, app):
         body = {
             "provider": "fake",
             "model": "fake-ok",
             "input": "hi",
-            "tier": "2h",
+            "tier": "soonest",
             "max_output_tokens": 9999,
         }
-        job = (await client.post("/jobs", json=body, headers=AUTH)).json()
+        refused = await client.post("/jobs", json=body, headers=AUTH)
+        assert refused.status_code == 422
+        assert "BROKER_MAX_OUTPUT_TOKENS (256)" in refused.text
+        assert app.state.store.list_jobs() == []  # nothing stored, nothing sent
+        at_cap = await client.post("/jobs", json={**body, "max_output_tokens": 256}, headers=AUTH)
+        assert at_cap.status_code == 202 and at_cap.json()["max_output_tokens"] == 256
+        omitted = {k: v for k, v in body.items() if k != "max_output_tokens"}
+        job = (await client.post("/jobs", json=omitted, headers=AUTH)).json()
         assert job["max_output_tokens"] == 256
+
+        await drive(app, clock)
+        url = f"/jobs/{job['id']}/continue"
+        over = await client.post(url, json={"input": "x", "max_output_tokens": 257}, headers=AUTH)
+        assert over.status_code == 422
+        assert "BROKER_MAX_OUTPUT_TOKENS (256)" in over.text
+        assert len(app.state.store.turns_for_job(job["id"])) == 1
+        ok = await client.post(url, json={"input": "x", "max_output_tokens": 100}, headers=AUTH)
+        assert ok.status_code == 202 and ok.json()["turns"][1]["max_output_tokens"] == 100
 
 
 async def test_full_lifecycle_and_get(make_settings, clock):
@@ -458,10 +484,18 @@ async def test_vendor_rejection_is_stored_as_failed(make_settings, clock):
         [(job_id, state, error)] = job_rows(app)
         assert state == "failed" and "bad model" in error
         assert app.state.store.latest_turn(job_id).state is JobState.FAILED
+        # A definite refusal releases the key: the failed job stays, without the key.
+        assert app.state.store.get_job(job_id).idempotency_key is None
+
+        vendor.error = None
+        retry = await client.post("/jobs", json=body, headers=headers)
+        assert retry.status_code == 202
+        assert retry.json()["id"] != job_id and retry.json()["state"] == "queued"
+        assert vendor.submits == 2
+        assert len(job_rows(app)) == 2
         repeat = await client.post("/jobs", json=body, headers=headers)
-        assert repeat.status_code == 200
-        assert repeat.json()["id"] == job_id and repeat.json()["state"] == "failed"
-        assert vendor.submits == 1
+        assert repeat.status_code == 200 and repeat.json()["id"] == retry.json()["id"]
+        assert vendor.submits == 2
 
 
 async def test_idempotency_key_returns_the_existing_job(make_settings, clock):
@@ -498,6 +532,8 @@ async def test_idempotency_key_returns_the_existing_job(make_settings, clock):
 
 
 async def test_stale_submitting_jobs_fail_at_startup(make_settings):
+    import dataclasses
+
     from deferred_broker.poller import SUBMIT_UNKNOWN
     from deferred_broker.store import Job, Store
 
@@ -535,11 +571,22 @@ async def test_stale_submitting_jobs_fail_at_startup(make_settings):
         assert old["state"] == "failed"
         assert old["last_error"] == SUBMIT_UNKNOWN
         assert old["turns"][0]["state"] == "failed"
+        # No age test: at startup a job one minute old lost its submit just the same.
         young = (await client.get("/jobs/job_young", headers=AUTH)).json()
-        assert young["state"] == "submitting"
-        clock.advance(300)
-        assert app.state.poller.fail_stale_submits() == 1
-        assert app.state.store.get_job("job_young").state is JobState.FAILED
+        assert young["state"] == "failed"
+        assert young["last_error"] == SUBMIT_UNKNOWN
+        # While running, the poller never sweeps: a submit in flight is in submitting too.
+        app.state.store.insert_job(
+            dataclasses.replace(
+                app.state.store.get_job("job_old"),
+                id="job_live",
+                state=JobState.SUBMITTING,
+                last_error=None,
+            )
+        )
+        clock.advance(3600)
+        await app.state.poller.run_once()
+        assert app.state.store.get_job("job_live").state is JobState.SUBMITTING
 
 
 async def test_webhook_url_rejection_does_not_show_the_resolved_address(make_settings, clock):
@@ -562,3 +609,199 @@ async def test_webhook_url_rejection_does_not_show_the_resolved_address(make_set
         assert response.status_code == 422
         assert "private address" in response.text
         assert "10.1.2.3" not in response.text
+
+
+class GatedContinue(FakeProvider):
+    """Follow-up create that waits on a gate and can fail."""
+
+    def __init__(self, clock) -> None:
+        super().__init__(speed=1, clock=clock)
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.error: ProviderError | None = None
+        self.creates = 0
+
+    async def continue_(self, previous_vendor_id, request):
+        self.creates += 1
+        await self.gate.wait()
+        if self.error is not None:
+            raise self.error
+        return await super().continue_(previous_vendor_id, request)
+
+
+async def completed_job(client, app, clock) -> str:
+    body = {"provider": "fake", "model": "fake-ok", "input": "hi", "tier": "soonest"}
+    job_id = (await client.post("/jobs", json=body, headers=AUTH)).json()["id"]
+    await drive(app, clock)
+    return job_id
+
+
+async def test_continue_records_a_submitting_turn_before_the_vendor_call(make_settings, clock):
+    vendor = GatedContinue(clock)
+    vendor.gate.clear()
+    async with running(make_settings(), providers={"fake": vendor}, clock=clock) as (
+        client,
+        app,
+    ):
+        job_id = await completed_job(client, app, clock)
+        url = f"/jobs/{job_id}/continue"
+        pending = asyncio.create_task(client.post(url, json={"input": "more"}, headers=AUTH))
+        while vendor.creates == 0:
+            await asyncio.sleep(0)
+        turns = app.state.store.turns_for_job(job_id)
+        assert [(t.seq, t.state) for t in turns] == [
+            (1, JobState.COMPLETED),
+            (2, JobState.SUBMITTING),
+        ]
+        assert turns[1].vendor_id is None
+        during = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
+        assert during["state"] == "completed"
+        assert during["turns"][1]["state"] == "submitting"
+        vendor.gate.set()
+        response = await pending
+        assert response.status_code == 202
+        assert [t["state"] for t in response.json()["turns"]] == ["completed", "queued"]
+        assert response.json()["turns"][1]["vendor_id"] is not None
+
+
+async def test_continue_rejected_by_the_vendor_keeps_the_job_continuable(make_settings, clock):
+    vendor = GatedContinue(clock)
+    async with running(make_settings(), providers={"fake": vendor}, clock=clock) as (
+        client,
+        app,
+    ):
+        job_id = await completed_job(client, app, clock)
+        url = f"/jobs/{job_id}/continue"
+        vendor.error = ProviderError("create failed, HTTP 400: bad input", status_code=400)
+        refused = await client.post(url, json={"input": "more"}, headers=AUTH)
+        assert refused.status_code == 422
+        view = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
+        assert view["state"] == "completed"
+        assert [t["state"] for t in view["turns"]] == ["completed", "failed"]
+        assert "bad input" in view["turns"][1]["error"]
+
+        # The failed attempt has no vendor id, so the next continue chains on turn 1.
+        vendor.error = None
+        again = await client.post(url, json={"input": "more"}, headers=AUTH)
+        assert again.status_code == 202
+        assert [t["seq"] for t in again.json()["turns"]] == [1, 2, 3]
+        assert [t["state"] for t in again.json()["turns"]] == ["completed", "failed", "queued"]
+        await drive(app, clock)
+        done = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
+        assert done["state"] == "completed" and done["turns"][2]["state"] == "completed"
+
+
+async def test_stale_followup_fails_the_turn_and_notes_the_job(make_settings):
+    from deferred_broker.poller import FOLLOWUP_UNKNOWN
+
+    clock = Clock()
+    settings = make_settings()
+    async with running(settings, providers=fake(clock), clock=clock) as (client, app):
+        job_id = await completed_job(client, app, clock)
+        # A broker stop during the follow-up create leaves this row behind.
+        app.state.store.insert_turn(job_id, 2, 0.5, clock(), state=JobState.SUBMITTING)
+    # Restarted at once: the startup sweep has no age test.
+    async with running(settings, providers=fake(clock), clock=clock) as (client, app):
+        view = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
+        assert view["state"] == "completed"
+        assert view["last_error"] == FOLLOWUP_UNKNOWN
+        assert [t["state"] for t in view["turns"]] == ["completed", "failed"]
+        again = await client.post(f"/jobs/{job_id}/continue", json={"input": "x"}, headers=AUTH)
+        assert again.status_code == 202
+        assert again.json()["last_error"] is None
+
+
+async def test_a_hanging_vendor_create_is_abandoned_as_outcome_unknown(
+    make_settings, clock, monkeypatch
+):
+    from deferred_broker import api
+
+    monkeypatch.setattr(api, "CREATE_CALL_LIMIT_SECONDS", 0.05)
+    vendor = GatedContinue(clock)
+    async with running(make_settings(), providers={"fake": vendor}, clock=clock) as (
+        client,
+        app,
+    ):
+        job_id = await completed_job(client, app, clock)
+        vendor.gate.clear()
+        response = await client.post(f"/jobs/{job_id}/continue", json={"input": "x"}, headers=AUTH)
+        assert response.status_code == 502
+        assert "outcome unknown" in response.text
+        view = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
+        assert view["state"] == "completed"
+        assert view["turns"][1]["state"] == "failed"
+        vendor.gate.set()
+
+
+class HangingCancel(FakeProvider):
+    def __init__(self, clock, delay: float) -> None:
+        super().__init__(speed=1, clock=clock)
+        self.delay = delay
+
+    async def cancel(self, vendor_id):
+        await asyncio.sleep(self.delay)
+        return await super().cancel(vendor_id)
+
+
+async def test_a_slow_cancel_is_bounded_and_does_not_stall_the_poller(
+    make_settings, clock, monkeypatch
+):
+    import time
+
+    from deferred_broker import api
+
+    monkeypatch.setattr(api, "CANCEL_CALL_LIMIT_SECONDS", 0.5)
+    vendor = HangingCancel(clock, delay=5.0)
+    async with running(make_settings(), providers={"fake": vendor}, clock=clock) as (
+        client,
+        app,
+    ):
+        body = {"provider": "fake", "model": "fake-ok", "input": "hi", "tier": "soonest"}
+        a = (await client.post("/jobs", json=body, headers=AUTH)).json()["id"]
+        b = (await client.post("/jobs", json=body, headers=AUTH)).json()["id"]
+        clock.advance(3600)  # both turns are due and done at the vendor
+        cancel = asyncio.create_task(client.post(f"/jobs/{a}/cancel", headers=AUTH))
+        await asyncio.sleep(0.05)  # the cancel holds job a's lock
+        started = time.monotonic()
+        await app.state.poller.run_once()
+        assert time.monotonic() - started < 0.4
+        assert (await client.get(f"/jobs/{b}", headers=AUTH)).json()["state"] == "completed"
+        assert (await client.get(f"/jobs/{a}", headers=AUTH)).json()["state"] == "queued"
+        response = await cancel
+        assert response.status_code == 502
+        assert "did not answer within" in response.text
+        clock.advance(10)
+        await app.state.poller.run_once()
+        assert (await client.get(f"/jobs/{a}", headers=AUTH)).json()["state"] == "completed"
+
+
+async def test_a_refused_follow_up_does_not_mark_a_waiting_job_late(make_settings, clock):
+    vendor = GatedContinue(clock)
+    async with running(make_settings(), providers={"fake": vendor}, clock=clock) as (
+        client,
+        app,
+    ):
+        body = {"provider": "fake", "model": "fake-tool", "input": "hi", "deadline_hours": 1}
+        job_id = (await client.post("/jobs", json=body, headers=AUTH)).json()["id"]
+        await drive(app, clock, seconds=600)
+        view = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
+        assert view["state"] == "requires_action" and view["deadline_missed"] is False
+        clock.advance(3600)  # the caller answers after the deadline
+        vendor.error = ProviderError("create failed, HTTP 400: no", status_code=400)
+        result = {"tool_results": [{"call_id": "call_fake_1", "output": "x"}]}
+        refused = await client.post(f"/jobs/{job_id}/continue", json=result, headers=AUTH)
+        assert refused.status_code == 422
+        view = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
+        assert view["state"] == "requires_action" and view["deadline_missed"] is False
+        listed = (await client.get("/jobs", headers=AUTH)).json()["jobs"]
+        assert [j["deadline_missed"] for j in listed if j["id"] == job_id] == [False]
+
+
+async def test_inbound_poke_for_a_finished_turn_does_not_wait_for_the_job_lock(
+    make_settings, clock
+):
+    async with running(make_settings(), providers=fake(clock), clock=clock) as (client, app):
+        job_id = await completed_job(client, app, clock)
+        turn = app.state.store.latest_turn(job_id)
+        async with app.state.poller.locks.hold(job_id):  # a continue or cancel in flight
+            await asyncio.wait_for(app.state.poller.poke(turn), timeout=0.5)

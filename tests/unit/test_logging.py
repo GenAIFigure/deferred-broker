@@ -1,6 +1,8 @@
 import json
 import logging
 
+import pytest
+
 from deferred_broker.logging import (
     REDACTED,
     JsonFormatter,
@@ -9,6 +11,7 @@ from deferred_broker.logging import (
     redact,
     register_secrets,
     sanitise,
+    setup_logging,
 )
 
 
@@ -67,3 +70,48 @@ def test_filter_keeps_args_for_formatters_that_read_them():
     RedactingFilter().filter(record)
     assert isinstance(record.args, tuple) and len(record.args) == 4
     assert record.getMessage() == f'1.2.3.4 - "GET /x?k={REDACTED}" 200'
+
+
+@pytest.fixture
+def restore_loggers():
+    names = ["", "uvicorn", "uvicorn.error", "uvicorn.access", "httpx", "httpcore"]
+    saved = {
+        n: (
+            list(logging.getLogger(n).handlers),
+            logging.getLogger(n).propagate,
+            logging.getLogger(n).level,
+        )
+        for n in names
+    }
+    yield
+    for n, (handlers, propagate, level) in saved.items():
+        logger = logging.getLogger(n)
+        logger.handlers, logger.propagate = handlers, propagate
+        logger.setLevel(level)
+
+
+def test_uvicorn_loggers_get_the_json_handler(restore_loggers, capsys):
+    # As uvicorn's default config leaves them before it loads the app factory.
+    plain = logging.StreamHandler()
+    for name in ("uvicorn", "uvicorn.access"):
+        logging.getLogger(name).handlers = [plain]
+        logging.getLogger(name).propagate = False
+    logging.getLogger("uvicorn").setLevel(logging.INFO)
+    logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+    register_secrets(["uvicorn-secret-abcdef"])
+
+    setup_logging("INFO")
+
+    root_handler = logging.getLogger().handlers[0]
+    for name in ("uvicorn", "uvicorn.access"):
+        logger = logging.getLogger(name)
+        assert logger.handlers == [root_handler]
+        assert logger.propagate is False
+    assert isinstance(root_handler.formatter, JsonFormatter)
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "1.2.3.4", "GET", "/x?k=uvicorn-secret-abcdef", "1.1", 200
+    )
+    logging.getLogger("uvicorn.error").info("Application startup complete.")
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [entry["logger"] for entry in lines] == ["uvicorn.access", "uvicorn.error"]
+    assert lines[0]["msg"] == f'1.2.3.4 - "GET /x?k={REDACTED} HTTP/1.1" 200'

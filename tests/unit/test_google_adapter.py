@@ -201,3 +201,113 @@ def test_adc_without_extra_is_a_clear_error(monkeypatch):
     monkeypatch.setattr(importlib, "import_module", missing)
     with pytest.raises(RuntimeError, match="google"):
         google.AdcToken()
+
+
+def test_tools_and_vendor_options_on_first_turn_and_follow_up():
+    tools = tuple(fixture("google/function_tool.json"))
+    options = {
+        "generation_config": {"temperature": 0.2, "tool_choice": "auto"},
+        "response_format": {"type": "object"},
+    }
+    first = build_body(
+        TurnRequest(
+            model="gemini-3.8-flash",
+            tier="deferred",
+            input="What is the stock price of GOOG?",
+            instructions="Answer with the tool result only.",
+            max_output_tokens=512,
+            tools=tools,
+            vendor_options=options,
+        )
+    )
+    assert first["tools"] == list(tools)
+    # Merged with the broker's max_output_tokens.
+    assert first["generation_config"] == {
+        "temperature": 0.2,
+        "tool_choice": "auto",
+        "max_output_tokens": 512,
+    }
+    assert first["response_format"] == {"type": "object"}
+    follow_up = build_body(
+        TurnRequest(
+            model="gemini-3.8-flash",
+            tier="deferred",
+            instructions="Answer with the tool result only.",
+            max_output_tokens=512,
+            tool_results=(ToolResult("fc_derived_stock_price", '{"price": 175.5}'),),
+            tools=tools,
+            vendor_options=options,
+        ),
+        previous_interaction_id="v1_derived_stock_price",
+    )
+    # Turn-scoped fields don't carry over on Google, so all of them are sent again.
+    assert follow_up["tools"] == list(tools)
+    assert follow_up["system_instruction"] == "Answer with the tool result only."
+    assert follow_up["generation_config"] == first["generation_config"]
+    assert follow_up["input"] == [
+        {
+            "type": "function_result",
+            "call_id": "fc_derived_stock_price",
+            "result": '{"price": 175.5}',
+        }
+    ]
+    assert options["generation_config"] == {"temperature": 0.2, "tool_choice": "auto"}
+
+
+def test_broker_max_output_tokens_wins_over_generation_config():
+    body = build_body(
+        TurnRequest(
+            model="gemini-4-argon",
+            tier="deferred",
+            input="hi",
+            max_output_tokens=64,
+            vendor_options={"generation_config": {"max_output_tokens": 99999}},
+        )
+    )
+    assert body["generation_config"] == {"max_output_tokens": 64}
+
+
+def test_vendor_option_allowlist():
+    from deferred_broker.providers.google import check_vendor_options
+
+    check_vendor_options(
+        {
+            "response_format": {"type": "object"},
+            "generation_config": {
+                "temperature": 1,
+                "top_p": 0.9,
+                "seed": 7,
+                "stop_sequences": ["END"],
+                "thinking_level": "low",
+                "thinking_summaries": "none",
+                "tool_choice": "auto",
+            },
+        }
+    )
+    for key in (
+        "model",
+        "input",
+        "background",
+        "store",
+        "service_tier",
+        "stream",
+        "previous_interaction_id",
+        "continuation_token",
+        "system_instruction",
+        "tools",
+        "tool_choice",
+    ):
+        with pytest.raises(ValueError, match="allowed: generation_config, response_format"):
+            check_vendor_options({key: 1})
+    with pytest.raises(ValueError, match="allowed: seed, stop_sequences"):
+        check_vendor_options({"generation_config": {"max_output_tokens": 10}})
+    with pytest.raises(ValueError, match="must be an object"):
+        check_vendor_options({"generation_config": "hot"})
+
+
+def test_documented_function_call_sample_is_requires_action():
+    status = parse_interaction(fixture("google/derived_get_requires_action_stock.json"))
+    assert status.state is JobState.REQUIRES_ACTION
+    [call] = status.tool_calls
+    assert (call.call_id, call.name) == ("fc_derived_stock_price", "get_stock_price")
+    assert json.loads(call.arguments) == {"ticker": "GOOG"}

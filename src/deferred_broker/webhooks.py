@@ -8,7 +8,9 @@ any other secret is used as raw UTF-8 bytes.
 Each delivery, DNS lookup and connect included, is bounded as a whole by
 ``BROKER_WEBHOOK_TIMEOUT_SECONDS``. Up to ``BROKER_WEBHOOK_CONCURRENCY``
 deliveries run at once, and the loop never waits for a running one, so a
-slow receiver holds one slot and delays no other job.
+slow receiver holds one slot and delays no other job. Every failed attempt,
+whatever raised, is counted and backed off, so a delivery is never retried
+in a tight loop.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import random
 import secrets
 import time
@@ -27,11 +30,11 @@ from datetime import UTC, datetime
 
 import httpx
 
-from deferred_broker.config import Settings
+from deferred_broker.config import Settings, webhook_key
 from deferred_broker.logging import get_logger, sanitise
 from deferred_broker.ssrf import WebhookURLError, check_shape
 from deferred_broker.states import JobState
-from deferred_broker.store import Delivery, Job, Store
+from deferred_broker.store import Delivery, Job, Store, deadline_missed
 
 log = get_logger(__name__)
 
@@ -46,9 +49,20 @@ EVENT_STATES = {
 
 
 def secret_bytes(secret: str) -> bytes:
-    if secret.startswith("whsec_"):
-        return base64.b64decode(secret[len("whsec_") :])
-    return secret.encode()
+    return webhook_key(secret)
+
+
+def capped_growth(base: float, factor: float, attempts: int, cap: float) -> float:
+    """``min(cap, base * factor**attempts)`` without overflow for any ``attempts``.
+
+    ``factor**attempts`` overflows a float (OverflowError) long before the
+    count stops growing, so the cap is decided in log space first.
+    """
+    if attempts <= 0 or factor <= 1.0:
+        return min(cap, base)
+    if attempts * math.log(factor) >= math.log(cap / base):
+        return cap
+    return min(cap, base * factor**attempts)
 
 
 def sign(secret: str, msg_id: str, timestamp: int, body: bytes) -> str:
@@ -92,6 +106,16 @@ def verify(
     return False
 
 
+def _type_name(exc: BaseException) -> str:
+    """``RuntimeError`` for builtins, ``binascii.Error`` otherwise; never the message."""
+    kind = type(exc)
+    return (
+        kind.__qualname__
+        if kind.__module__ == "builtins"
+        else f"{kind.__module__}.{kind.__qualname__}"
+    )
+
+
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, UTC).isoformat().replace("+00:00", "Z")
 
@@ -119,6 +143,7 @@ class WebhookQueue:
             return None
         now = self._clock()
         turns = self._store.turns_for_job(job.id)
+        # Metadata is the caller's own string map, size-limited at submit.
         payload: dict[str, object] = {
             "type": f"job.{state.value}",
             "job_id": job.id,
@@ -130,7 +155,9 @@ class WebhookQueue:
                 "tier": job.tier,
                 "turns": len(turns),
                 "overdue": bool(turns and turns[-1].overdue),
+                "deadline_missed": deadline_missed(job, turns, now),
                 "error": job.last_error,
+                "metadata": job.metadata,
             },
         }
         if self._settings.webhook_include_output:
@@ -155,8 +182,8 @@ class WebhookQueue:
     def backoff(self, attempts: int) -> float:
         """Exponential backoff with full jitter."""
         s = self._settings
-        ceiling = min(
-            s.webhook_backoff_cap_seconds, s.webhook_backoff_start_seconds * 2.0**attempts
+        ceiling = capped_growth(
+            s.webhook_backoff_start_seconds, 2.0, attempts, s.webhook_backoff_cap_seconds
         )
         return self._rand() * ceiling
 
@@ -170,20 +197,21 @@ class WebhookQueue:
         if job is None or job.webhook_url is None or settings.webhook_secret is None:
             error = "job, webhook_url or BROKER_WEBHOOK_SECRET missing"
         else:
-            body = delivery.payload.encode()
-            timestamp = int(now)
-            headers = {
-                "content-type": "application/json",
-                "user-agent": "deferred-broker",
-                "webhook-id": delivery.id,
-                "webhook-timestamp": str(timestamp),
-                "webhook-signature": sign(
-                    settings.webhook_secret.get_secret_value(), delivery.id, timestamp, body
-                ),
-            }
             limit = settings.webhook_timeout_seconds
             try:
                 check_shape(job.webhook_url, settings)
+                body = delivery.payload.encode()
+                timestamp = int(now)
+                # Signed inside the try: whatever fails here is one counted attempt.
+                headers = {
+                    "content-type": "application/json",
+                    "user-agent": "deferred-broker",
+                    "webhook-id": delivery.id,
+                    "webhook-timestamp": str(timestamp),
+                    "webhook-signature": sign(
+                        settings.webhook_secret.get_secret_value(), delivery.id, timestamp, body
+                    ),
+                }
                 request = self._client.build_request(
                     "POST", job.webhook_url, content=body, headers=headers
                 )
@@ -204,6 +232,9 @@ class WebhookQueue:
                 error = f"{type(exc).__name__}: {exc}"
             except TimeoutError:
                 error = f"delivery took longer than BROKER_WEBHOOK_TIMEOUT_SECONDS ({limit:g} s)"
+            except Exception as exc:
+                # Only the type: the message of an unexpected error may quote request data.
+                error = f"unexpected {_type_name(exc)} while preparing or sending the delivery"
 
         if error is None:
             self._store.update_delivery(
@@ -216,6 +247,13 @@ class WebhookQueue:
                 delivered_at=now,
             )
             return
+        self._record_failure(delivery, attempts, now, status, error)
+
+    def _record_failure(
+        self, delivery: Delivery, attempts: int, now: float, status: int | None, error: str
+    ) -> None:
+        """Count a failed attempt and back off, or give up after the attempt or age limit."""
+        settings = self._settings
         too_old = now - delivery.created_at >= settings.webhook_max_age_seconds
         give_up = attempts >= settings.webhook_max_attempts or too_old
         log.warning(
@@ -248,8 +286,20 @@ class WebhookQueue:
     async def _deliver_in_slot(self, delivery: Delivery) -> None:
         try:
             await self.deliver(delivery)
-        except Exception:
+        except Exception as exc:
+            # deliver() records its own failures; this is a bug or a store error. Count the
+            # attempt anyway, so the delivery is backed off instead of restarted at once.
             log.exception("webhook delivery error", extra={"delivery_id": delivery.id})
+            try:
+                self._record_failure(
+                    delivery,
+                    delivery.attempts + 1,
+                    self._clock(),
+                    None,
+                    f"unexpected {_type_name(exc)} in the webhook dispatcher",
+                )
+            except Exception:
+                log.exception("could not record the webhook failure")
         finally:
             self._running.pop(delivery.id, None)
             self._wake.set()  # a slot is free
