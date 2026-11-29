@@ -19,6 +19,13 @@ COPY src ./src
 RUN uv sync --locked --no-dev --extra google --no-editable
 
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+# The pinned base can lag Debian security fixes, so the build applies them here. The
+# trade-off: two builds at different times are no longer identical, because each takes
+# the Debian packages current at its build time. Only the runtime stage needs this; the
+# build stage contributes nothing but /app/.venv.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10001 broker \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin broker \
     && mkdir /data \

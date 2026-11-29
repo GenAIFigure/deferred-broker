@@ -29,7 +29,7 @@ The background, the vendor terms and a small tier planner are in the article [De
 
 ## Quick start
 
-From clone to a finished batch of fake jobs and a savings report, without vendor keys. Measured on 29 November 2026 on an Apple silicon Mac from a fresh copy: 28 s with Docker, including a `--no-cache` image build of 10 s, and 18 s with `uv run`. The two pinned base images were already in the local image store; on a new machine, pulling them adds to the Docker time.
+From clone to a finished batch of fake jobs and a savings report, without vendor keys. Measured on 29 November 2026 on an Apple silicon Mac from a fresh copy: 24 s with Docker, including a `--no-cache` image build of 7 s that also applies the Debian security updates, and 18 s with `uv run`. The two pinned base images were already in the local image store; on a new machine, pulling them adds to the Docker time.
 
 With Docker:
 

@@ -17,6 +17,7 @@ curl -fsS http://127.0.0.1:8080/health
 - `compose.yaml` binds the port to `127.0.0.1` only. Put a TLS reverse proxy in front to expose it, and enforce the Host header there (optionally also with `BROKER_TRUSTED_HOSTS`).
 - The image runs as uid 10001 and keeps its data in the `/data` volume (`BROKER_DB_PATH=/data/broker.db`). `compose.yaml` adds a read-only root filesystem, a `tmpfs` for `/tmp`, all capabilities dropped and `no-new-privileges`; set the same when you run the image another way.
 - Base images are pinned by digest in the `Dockerfile`, and the image is built with `uv sync --locked`.
+- The runtime stage runs `apt-get upgrade` at build time, because the pinned base can lag Debian security fixes. Each build therefore takes the Debian packages current at that moment, so two builds at different times are not identical. Rebuild the image to pick up later Debian security fixes; the CI image scan fails on a HIGH or CRITICAL finding that has a fix.
 
 Run exactly one broker process (one uvicorn worker, one container) per database file. SQLite and the per-job locks that serialise continue, cancel and polling are process-local, so a second worker or replica would race on the same jobs. Do not scale the compose service.
 
