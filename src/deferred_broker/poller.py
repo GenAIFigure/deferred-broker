@@ -6,16 +6,25 @@ inbound poke) are serialised by a per-job asyncio lock. The lock is
 process-local, which is one reason the broker runs as a single process.
 Each recorded outcome (turn, job state, webhook, next poll) is written in
 one SQLite transaction, so a stop leaves either all of it or none.
+
+Scheduling is per turn: the dispatcher in ``Poller.run`` starts one task per
+due turn, oldest due first, up to ``poll_concurrency`` at a time, and never
+waits for running fetches before it starts the next due turn. Each fetch has
+its own time limit (``poll_fetch_timeout_seconds``), so one slow vendor call
+delays only its own job.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import random
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 
 from deferred_broker.config import Settings
 from deferred_broker.logging import get_logger, sanitise
@@ -26,8 +35,13 @@ from deferred_broker.webhooks import WebhookQueue, capped_growth
 
 log = get_logger(__name__)
 
-# Total limit for one vendor fetch; httpx timeouts apply per read only.
-FETCH_CALL_LIMIT_SECONDS = 90.0
+# The dispatcher counts as stalled when it has not completed a scan for
+# max(STALL_MIN_SECONDS, STALL_SCANS * poll_scan_seconds); GET /health then answers 503.
+STALL_MIN_SECONDS = 60.0
+STALL_SCANS = 10
+# GET /health needs no token, so its counts come from a snapshot at most this old:
+# however often it is called, the count queries run at most once per interval.
+PROGRESS_TTL_SECONDS = 5.0
 PROVIDER_MISSING = (
     "provider {name!r} is not configured on this broker, so this job is not polled; "
     "configure it again and restart to resume"
@@ -38,6 +52,36 @@ FOLLOWUP_UNKNOWN = (
     "started and billed it, but the broker does not track it; check the vendor console "
     "before you continue again"
 )
+
+
+def stall_threshold(settings: Settings) -> float:
+    """Seconds without a completed dispatcher scan after which /health reports degraded."""
+    return max(STALL_MIN_SECONDS, STALL_SCANS * settings.poll_scan_seconds)
+
+
+@dataclass(frozen=True)
+class _Counts:
+    taken_at: float
+    due: int
+    overdue: int
+    oldest_overdue_at: float | None
+    webhook_queue: int
+
+
+@dataclass(frozen=True)
+class Progress:
+    """Poller figures for GET /health: counts and ages only, never ids or content.
+
+    The count fields are ``None`` when they were not read (database unreachable).
+    """
+
+    last_scan_age_seconds: float | None
+    in_flight: int
+    due: int | None
+    overdue: int | None
+    oldest_overdue_seconds: float | None
+    webhook_queue: int | None
+    stalled: bool
 
 
 class JobLocks:
@@ -61,8 +105,17 @@ class JobLocks:
                 del self._locks[job_id]
 
     def is_held(self, job_id: str) -> bool:
+        """True while a coroutine holds the lock.
+
+        Between a release and the moment a waiting coroutine runs, this is False even
+        though that waiter is about to take the lock; use ``is_busy`` to cover it.
+        """
         lock = self._locks.get(job_id)
         return lock is not None and lock.locked()
+
+    def is_busy(self, job_id: str) -> bool:
+        """True while any coroutine holds or waits for the lock of this job."""
+        return self._users.get(job_id, 0) > 0
 
 
 class Poller:
@@ -86,6 +139,15 @@ class Poller:
         self.locks = JobLocks()
         self._in_flight: set[int] = set()  # turns with a fetch in progress
         self._repoll: set[int] = set()  # turns poked while their fetch was in flight
+        # One poll task per turn, started by the dispatcher or run_once. A turn id in
+        # here is never started again until its task has finished.
+        self._tasks: dict[int, asyncio.Task[None]] = {}
+        self._started_at = clock()
+        self._last_scan_at: float | None = None
+        self._counts: _Counts | None = None
+        # When the count queries last failed: a failure is cached like a snapshot, so
+        # unauthenticated /health calls cannot make a failing database run them often.
+        self._counts_failed_at: float | None = None
 
     def delay(self, attempts: int, target_hours: float, time_scale: float) -> float:
         """Seconds until the next poll.
@@ -231,24 +293,30 @@ class Poller:
         try:
             status: TurnStatus | None = None
             error: Exception | None = None
-            limit = asyncio.timeout(FETCH_CALL_LIMIT_SECONDS)
+            seconds = self._settings.poll_fetch_timeout_seconds
+            limit = asyncio.timeout(seconds)
             try:
                 async with limit:
                     status = await provider.fetch(turn.vendor_id)
             except TimeoutError as exc:
                 error = exc
                 if limit.expired():
-                    error = ProviderError(
-                        f"fetch did not finish within {FETCH_CALL_LIMIT_SECONDS:g} s"
-                    )
+                    # Counted like any failed fetch, so the turn backs off and a vendor
+                    # id that always hangs cannot keep a slot busy on every scan.
+                    error = ProviderError(f"fetch did not finish within {seconds:g} s")
             except Exception as exc:
                 error = exc
             if self.locks.is_held(turn.job_id):
                 # A cancel or continue holds the job (up to its own time limit). Do not
                 # make the whole scan wait for it: drop this result and poll again soon.
-                self._store.update_turn(
-                    turn.id, next_poll_at=self._clock() + self._settings.poll_start_seconds
-                )
+                # A poke that came in during the fetch still asks for a poll now; it is
+                # cleared here, or it would stay in _repoll for good.
+                poked = turn.id in self._repoll
+                self._repoll.discard(turn.id)
+                soon = 0.0 if poked else self._settings.poll_start_seconds
+                self._store.update_turn(turn.id, next_poll_at=self._clock() + soon)
+                if poked:
+                    self._wake.set()
                 return
             async with self.locks.hold(turn.job_id):
                 self._in_flight.discard(turn.id)
@@ -341,37 +409,187 @@ class Poller:
             self._store.set_job_error(turn.job_id, shown, now)
             self.schedule(turn, provider, attempts=turn.poll_attempts + 1)
 
+    # Dispatch
+
+    @property
+    def in_flight(self) -> int:
+        """Poll tasks running now (at most ``poll_concurrency``)."""
+        return len(self._tasks)
+
+    def _free_slots(self) -> int:
+        return max(0, self._settings.poll_concurrency - len(self._tasks))
+
+    async def _guarded(self, turn: Turn) -> None:
+        try:
+            await self.poll_turn(turn)
+        except Exception:
+            log.exception("poll error", extra={"turn_id": turn.id})
+            # Whatever failed, the turn waits the cap before its next try, so a
+            # bug can never turn into a poll on every scan.
+            try:
+                fresh = self._store.get_turn(turn.id)
+                if fresh is not None and fresh.state not in TURN_DONE:
+                    later = self._clock() + self._settings.poll_cap_seconds
+                    self._store.update_turn(turn.id, next_poll_at=later)
+            except Exception:
+                log.exception("could not push the next poll", extra={"turn_id": turn.id})
+
+    def _finished(self, turn_id: int, task: asyncio.Task[None]) -> None:
+        if self._tasks.get(turn_id) is task:
+            del self._tasks[turn_id]
+        if not task.cancelled() and task.exception() is not None:
+            # _guarded catches Exception; this is only a BaseException that is not a cancel.
+            log.error("poll task ended abnormally", extra={"turn_id": turn_id})
+        # A slot is free: the dispatcher may start the next due turn now.
+        self._wake.set()
+
+    def _start_due(
+        self, now: float, limit: int, skip: frozenset[int] | set[int] = frozenset()
+    ) -> list[tuple[int, asyncio.Task[None]]]:
+        """Start one poll task per due turn, oldest due first, up to ``limit`` tasks.
+
+        Turns with a task in flight, and the ``skip`` ids, are not started.
+        """
+        if limit <= 0:
+            return []
+        due = self._store.due_turns(now, limit, exclude=set(self._tasks) | skip)
+        self._last_scan_at = self._clock()
+        started: list[tuple[int, asyncio.Task[None]]] = []
+        for turn in due:
+            task = asyncio.create_task(self._guarded(turn), name=f"poll-turn-{turn.id}")
+            self._tasks[turn.id] = task
+            task.add_done_callback(functools.partial(self._finished, turn.id))
+            started.append((turn.id, task))
+        return started
+
     async def run_once(self) -> int:
-        limit = self._settings.poll_concurrency * 4
-        due = self._store.due_turns(self._clock(), limit)
-        semaphore = asyncio.Semaphore(self._settings.poll_concurrency)
+        """Poll the turns that are due now and wait for those polls.
 
-        async def guarded(turn: Turn) -> None:
-            async with semaphore:
-                try:
-                    await self.poll_turn(turn)
-                except Exception:
-                    log.exception("poll error", extra={"turn_id": turn.id})
-                    # Whatever failed, the turn waits the cap before its next try, so a
-                    # bug can never turn into a poll on every scan.
-                    try:
-                        fresh = self._store.get_turn(turn.id)
-                        if fresh is not None and fresh.state not in TURN_DONE:
-                            later = self._clock() + self._settings.poll_cap_seconds
-                            self._store.update_turn(turn.id, next_poll_at=later)
-                    except Exception:
-                        log.exception("could not push the next poll", extra={"turn_id": turn.id})
+        For tests and callers that want one synchronous pass. It uses the
+        dispatcher's own start path, so the concurrency limit and the in-flight
+        exclusion hold here too. Each turn due at the start is polled at most once,
+        up to ``poll_concurrency * 4`` turns. Returns the number of turns polled.
+        """
+        now = self._clock()
+        budget = self._settings.poll_concurrency * 4
+        seen: set[int] = set()
+        mine: set[asyncio.Task[None]] = set()
+        exhausted = False
+        try:
+            while True:
+                room = min(self._free_slots(), budget - len(seen))
+                if room > 0 and not exhausted:
+                    started = self._start_due(now, room, seen)
+                    exhausted = len(started) < room
+                    for turn_id, task in started:
+                        seen.add(turn_id)
+                        mine.add(task)
+                if not mine:
+                    break
+                _, mine = await asyncio.wait(mine, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            # Cancelled or failed while waiting: do not leave this pass's fetches running.
+            for task in mine:
+                task.cancel()
+            await asyncio.gather(*mine, return_exceptions=True)
+            raise
+        return len(seen)
 
-        await asyncio.gather(*(guarded(t) for t in due))
-        return len(due)
+    def _sleep_for(self) -> float:
+        """Seconds until the dispatcher should look again, at most ``poll_scan_seconds``."""
+        scan = self._settings.poll_scan_seconds
+        if not self._free_slots():
+            return scan  # a finishing task sets the wake event
+        earliest = self._store.next_due_at(exclude=set(self._tasks))
+        if earliest is None:
+            return scan
+        return min(scan, max(0.0, earliest - self._clock()))
 
     async def run(self) -> None:
-        while True:
-            # Clear first, so a wake-up set while run_once works is not lost.
-            self._wake.clear()
-            try:
-                await self.run_once()
-            except Exception:
-                log.exception("poller loop error")
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=self._settings.poll_scan_seconds)
+        """Dispatch due turns until cancelled; cancel and await in-flight polls on exit.
+
+        Wakes when a poll task finishes (a slot frees), on a poke, at the earliest
+        due time, and at least every ``poll_scan_seconds``.
+        """
+        try:
+            while True:
+                # Clear first, so a wake-up set while this pass works is not lost.
+                self._wake.clear()
+                timeout = self._settings.poll_scan_seconds
+                try:
+                    self._start_due(self._clock(), self._free_slots())
+                    # All slots busy is a completed scan too: the dispatcher is alive.
+                    self._last_scan_at = self._clock()
+                    timeout = self._sleep_for()
+                except Exception:
+                    log.exception("poller loop error")
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), timeout=timeout)
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        """Cancel every poll task in flight and wait until they have ended.
+
+        A cancelled fetch records nothing; its turn stays due and is polled
+        again after the restart. Safe to call more than once.
+        """
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    # Progress for GET /health
+
+    def progress(self, *, with_counts: bool = True) -> Progress:
+        """Dispatcher liveness and counts. Raises ``sqlite3.Error`` when counts fail.
+
+        Counts come from a snapshot refreshed at most every ``PROGRESS_TTL_SECONDS``,
+        so a caller without a token cannot make the broker run the queries often. A
+        failed attempt is kept for the same time: until it expires every call raises
+        again without querying.
+        """
+        now = self._clock()
+        since = self._last_scan_at if self._last_scan_at is not None else self._started_at
+        stalled = now - since > stall_threshold(self._settings)
+        age = None if self._last_scan_at is None else max(0.0, now - self._last_scan_at)
+        counts: _Counts | None = None
+        if with_counts:
+            counts = self._counts
+            if counts is None or not 0 <= now - counts.taken_at < PROGRESS_TTL_SECONDS:
+                failed = self._counts_failed_at
+                if failed is not None and 0 <= now - failed < PROGRESS_TTL_SECONDS:
+                    raise sqlite3.OperationalError("count queries failed recently")
+                try:
+                    counts = self._read_counts(now)
+                except Exception:
+                    self._counts_failed_at = now
+                    raise
+                self._counts = counts
+                self._counts_failed_at = None
+        oldest = None
+        if counts is not None and counts.oldest_overdue_at is not None:
+            oldest = max(0.0, now - counts.oldest_overdue_at)
+        return Progress(
+            last_scan_age_seconds=age,
+            in_flight=len(self._tasks),
+            due=counts.due if counts is not None else None,
+            overdue=counts.overdue if counts is not None else None,
+            oldest_overdue_seconds=oldest,
+            webhook_queue=counts.webhook_queue if counts is not None else None,
+            stalled=stalled,
+        )
+
+    def _read_counts(self, now: float) -> _Counts:
+        scales = {name: p.time_scale for name, p in self._providers.items()}
+        overdue, oldest = self._store.overdue_turn_stats(
+            now, self._settings.overdue_grace_seconds, scales
+        )
+        return _Counts(
+            taken_at=now,
+            due=self._store.count_due_turns(now),
+            overdue=overdue,
+            oldest_overdue_at=oldest,
+            webhook_queue=self._store.count_pending_deliveries(),
+        )

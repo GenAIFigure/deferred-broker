@@ -9,13 +9,23 @@ import contextlib
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from deferred_broker.pricing import PriceTable
 from deferred_broker.providers.base import ToolCall, Usage
-from deferred_broker.states import ACTIVE, TURN_DONE, JobState, can_transition, transition
+from deferred_broker.states import (
+    ACTIVE,
+    FINAL,
+    TURN_DONE,
+    JobState,
+    can_transition,
+    transition,
+)
 
 MIGRATIONS: list[str] = [
     # Version 1
@@ -96,7 +106,52 @@ MIGRATIONS: list[str] = [
     CREATE INDEX deliveries_job ON deliveries (job_id);
     CREATE INDEX turns_finished ON turns (finished_at);
     """,
+    # Version 4: savings ledger, so /savings survives the retention purge. One row per
+    # UTC day, provider, tier and model; money as exact Decimal strings.
+    """
+    CREATE TABLE savings_ledger (
+        day TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        model TEXT NOT NULL,
+        jobs INTEGER NOT NULL DEFAULT 0,
+        turns INTEGER NOT NULL DEFAULT 0,
+        unpriced_turns INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        thinking_tokens INTEGER NOT NULL DEFAULT 0,
+        tool_use_tokens INTEGER NOT NULL DEFAULT 0,
+        standard_usd TEXT NOT NULL DEFAULT '0',
+        actual_usd TEXT NOT NULL DEFAULT '0',
+        PRIMARY KEY (day, provider, tier, model)
+    );
+    ALTER TABLE turns ADD COLUMN ledgered INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE jobs ADD COLUMN ledger_counted INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX jobs_purge ON jobs (state, updated_at);
+    CREATE INDEX turns_unledgered ON turns (finished_at) WHERE ledgered = 0;
+    """,
 ]
+
+# The final states a purge looks at, in a fixed order.
+PURGE_STATES: tuple[str, ...] = tuple(sorted(s.value for s in FINAL))
+_TURN_DONE_VALUES: tuple[str, ...] = tuple(sorted(s.value for s in TURN_DONE))
+
+# Purge candidates of one final state, oldest first. A completed job can still be
+# continued: a follow-up turn in submitting or an active state keeps the job, so a
+# vendor call never loses its record; a pending webhook delivery keeps it as well.
+PURGE_SELECT = f"""SELECT j.id FROM jobs j
+    WHERE j.state = ? AND j.updated_at < ?
+    AND NOT EXISTS (SELECT 1 FROM deliveries d
+                    WHERE d.job_id = j.id AND d.state = 'pending')
+    AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id
+                    AND t.state NOT IN ({",".join("?" for _ in _TURN_DONE_VALUES)}))
+    ORDER BY j.updated_at"""  # noqa: S608
+
+
+def purge_select_params(state: str, cutoff: float) -> tuple[Any, ...]:
+    """Parameters for ``PURGE_SELECT``."""
+    return (state, cutoff, *_TURN_DONE_VALUES)
 
 
 @dataclass
@@ -187,6 +242,34 @@ class BilledTurn:
     finished_at: float
 
 
+@dataclass
+class LedgerEntry:
+    """One savings ledger row: the billed turns of one UTC day, provider, tier and model.
+
+    Costs were computed with the price in force when each turn finished and stay frozen.
+    """
+
+    day: str  # YYYY-MM-DD, UTC
+    provider: str
+    tier: str
+    model: str
+    jobs: int  # jobs whose first billed turn finished on this day
+    turns: int
+    unpriced_turns: int
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    thinking_tokens: int
+    tool_use_tokens: int
+    standard_usd: Decimal
+    actual_usd: Decimal
+
+
+def utc_day(ts: float) -> str:
+    """The UTC calendar day of a Unix time, as the ledger stores it."""
+    return datetime.fromtimestamp(ts, UTC).date().isoformat()
+
+
 def deadline_missed(job: Job, turns: list[Turn], now: float) -> bool:
     """True when the caller's deadline has passed before the job reached a final state.
 
@@ -272,17 +355,30 @@ def _delivery(row: sqlite3.Row) -> Delivery:
 class Store:
     """Thin repository over one SQLite connection, safe to share in one process."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, prices: PriceTable | None = None) -> None:
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._tx_depth = 0
+        # Prices for the savings ledger: each billed turn is priced once, when it finishes.
+        self._prices = prices if prices is not None else PriceTable.load_default()
         self._conn.execute("PRAGMA foreign_keys = ON")
+        # secure_delete makes SQLite zero the bytes a delete frees, on the page that held
+        # the row and on pages it moves to the freelist, so purged content is not left
+        # in free space. Those zeroed pages are new page versions: in WAL mode they are
+        # written to the -wal file, the main file keeps the old page until a checkpoint
+        # copies the new one over it, and older -wal frames keep it until the log is
+        # reset. A retention run that deleted jobs therefore ends with
+        # checkpoint_truncate(). Copies outside these files (backups, file system
+        # snapshots, disk blocks the file system already released) are not reached.
+        self._conn.execute("PRAGMA secure_delete = ON")
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
         self.migrate()
+        # Backfills turns billed before the ledger existed (v1.1 databases); idempotent.
+        self.ledger_unledgered()
 
     def close(self) -> None:
         with self._lock:
@@ -594,7 +690,11 @@ class Store:
         return _turn(row) if row else None
 
     def update_turn(self, turn_id: int, **fields: Any) -> None:
-        """Update named turn columns. A state change is checked against the table."""
+        """Update named turn columns. A state change is checked against the table.
+
+        When the update leaves the turn with usage and ``finished_at`` (billed), the
+        turn is added to the savings ledger in the same transaction, exactly once.
+        """
         allowed = {
             "vendor_id",
             "state",
@@ -615,7 +715,9 @@ class Store:
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"unknown turn fields: {sorted(unknown)}")
-        with self._lock:
+        # One transaction: the turn update that makes a turn billed and its ledger entry
+        # commit together, so a stop leaves both or neither.
+        with self.transaction():
             if "state" in fields:
                 current = self.get_turn(turn_id)
                 if current is None:
@@ -638,16 +740,28 @@ class Store:
                 f"UPDATE turns SET {assignments} WHERE id = :turn_id",  # noqa: S608
                 {**values, "turn_id": turn_id},
             )
+            if "usage" in fields or "finished_at" in fields:
+                self._ledger_turn(turn_id)
 
-    def due_turns(self, now: float, limit: int) -> list[Turn]:
+    def due_turns(
+        self, now: float, limit: int, *, exclude: frozenset[int] | set[int] = frozenset()
+    ) -> list[Turn]:
+        """Active turns whose poll is due, oldest due first, without the ``exclude`` ids.
+
+        The poller passes the turns it is fetching already (at most
+        ``poll_concurrency``), so a turn is never fetched twice at once.
+        """
         states = [s.value for s in ACTIVE]
         marks = ",".join("?" for _ in states)
+        skip = sorted(exclude)
+        not_in = f"AND id NOT IN ({','.join('?' for _ in skip)})" if skip else ""
         with self._lock:
             rows = self._conn.execute(
                 f"""SELECT * FROM turns WHERE state IN ({marks})
                     AND vendor_id IS NOT NULL AND next_poll_at IS NOT NULL
-                    AND next_poll_at <= ? ORDER BY next_poll_at LIMIT ?""",  # noqa: S608
-                (*states, now, limit),
+                    AND next_poll_at <= ? {not_in}
+                    ORDER BY next_poll_at, id LIMIT ?""",  # noqa: S608
+                (*states, now, *skip, limit),
             ).fetchall()
         return [_turn(r) for r in rows]
 
@@ -675,6 +789,186 @@ class Store:
             )
             for r in rows
         ]
+
+    # Savings ledger
+
+    def _ledger_turn(self, turn_id: int) -> bool:
+        """Add one billed turn to its day bucket, unless it is in the ledger already.
+
+        Runs inside the caller's transaction. The cost uses the price in force when
+        the turn finished and is frozen in the ledger. A job counts once, in the
+        bucket of its first ledgered turn. Returns True when the turn was added.
+        """
+        row = self._conn.execute(
+            """SELECT t.job_id, t.usage, t.finished_at, t.ledgered, j.provider, j.model,
+                      j.tier, j.ledger_counted
+               FROM turns t JOIN jobs j ON j.id = t.job_id WHERE t.id = ?""",
+            (turn_id,),
+        ).fetchone()
+        if row is None or row["ledgered"] or row["usage"] is None or row["finished_at"] is None:
+            return False
+        usage = Usage(**json.loads(row["usage"]))
+        provider, model, tier = row["provider"], row["model"], row["tier"]
+        cost = self._prices.cost(provider, model, tier, usage, row["finished_at"])
+        priced = cost.standard_usd is not None and cost.tier_usd is not None
+        key = (utc_day(row["finished_at"]), provider, tier, model)
+        where = "day = ? AND provider = ? AND tier = ? AND model = ?"
+        self._conn.execute(
+            "INSERT OR IGNORE INTO savings_ledger (day, provider, tier, model) VALUES (?, ?, ?, ?)",
+            key,
+        )
+        bucket = self._conn.execute(
+            f"SELECT standard_usd, actual_usd FROM savings_ledger WHERE {where}",  # noqa: S608
+            key,
+        ).fetchone()
+        standard = Decimal(bucket["standard_usd"])
+        actual = Decimal(bucket["actual_usd"])
+        if cost.standard_usd is not None and cost.tier_usd is not None:
+            standard += cost.standard_usd
+            actual += cost.tier_usd
+        new_job = 0 if row["ledger_counted"] else 1
+        self._conn.execute(
+            f"""UPDATE savings_ledger SET jobs = jobs + ?, turns = turns + 1,
+                unpriced_turns = unpriced_turns + ?, input_tokens = input_tokens + ?,
+                cached_input_tokens = cached_input_tokens + ?,
+                output_tokens = output_tokens + ?, thinking_tokens = thinking_tokens + ?,
+                tool_use_tokens = tool_use_tokens + ?, standard_usd = ?, actual_usd = ?
+                WHERE {where}""",  # noqa: S608
+            (
+                new_job,
+                0 if priced else 1,
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens,
+                usage.thinking_tokens,
+                usage.tool_use_tokens,
+                # Fixed-point text: exact, and readable without an exponent.
+                format(standard, "f"),
+                format(actual, "f"),
+                *key,
+            ),
+        )
+        self._conn.execute("UPDATE turns SET ledgered = 1 WHERE id = ?", (turn_id,))
+        if new_job:
+            self._conn.execute("UPDATE jobs SET ledger_counted = 1 WHERE id = ?", (row["job_id"],))
+        return True
+
+    def ledger_unledgered(self) -> int:
+        """Ledger every billed turn that is not in the ledger yet; returns the count.
+
+        Idempotent. Run at startup, it backfills turns from before the ledger (v1.1).
+        Turns are taken in ``finished_at`` order, so a job counts on its first day.
+        """
+        with self.transaction():
+            rows = self._conn.execute(
+                """SELECT id FROM turns WHERE ledgered = 0 AND usage IS NOT NULL
+                   AND finished_at IS NOT NULL ORDER BY finished_at, id"""
+            ).fetchall()
+            return sum(1 for r in rows if self._ledger_turn(int(r["id"])))
+
+    def ledger_entries(self, since_day: str | None = None) -> list[LedgerEntry]:
+        """Ledger rows of ``since_day`` (YYYY-MM-DD, UTC) and later, or all rows.
+
+        Safe to call from a worker thread.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM savings_ledger WHERE day >= ?
+                   ORDER BY day, provider, tier, model""",
+                (since_day or "",),
+            ).fetchall()
+        return [
+            LedgerEntry(
+                **{k: r[k] for k in r.keys() if k not in ("standard_usd", "actual_usd")},  # noqa: SIM118
+                standard_usd=Decimal(r["standard_usd"]),
+                actual_usd=Decimal(r["actual_usd"]),
+            )
+            for r in rows
+        ]
+
+    # Retention
+
+    def purge_finished(
+        self,
+        cutoff: float,
+        batch: int,
+        *,
+        keep_going: Callable[[], bool] | None = None,
+        skip: Callable[[str], bool] | None = None,
+    ) -> int:
+        """Delete finished jobs last updated before ``cutoff``, with their turns and deliveries.
+
+        Runs ``purge_batch`` until a batch deletes fewer than ``batch`` jobs, without
+        holding the lock between batches. ``keep_going`` is checked before each batch.
+        The broker itself runs the batches from the event loop (see retention.py).
+        Returns the number of jobs deleted.
+        """
+        total = 0
+        while keep_going is None or keep_going():
+            deleted = self.purge_batch(cutoff, batch, skip=skip)
+            total += deleted
+            if deleted < batch:
+                break
+        return total
+
+    def purge_batch(
+        self, cutoff: float, batch: int, *, skip: Callable[[str], bool] | None = None
+    ) -> int:
+        """Delete up to ``batch`` purgeable jobs in one transaction; returns the count.
+
+        Only jobs in a final state (completed, failed, cancelled, incomplete) whose turns
+        are all done and that have no pending webhook delivery are purged; a job in any
+        other state is never touched, however old. A job for which ``skip(job_id)`` is
+        true (its per-job lock is held, for example) is left for a later run.
+        """
+        if batch < 1:
+            raise ValueError("batch must be at least 1")
+        with self.transaction():
+            ids: list[tuple[str]] = []
+            # One query per final state, filling the batch state by state: with an
+            # equality on state, the jobs_purge (state, updated_at) index yields the rows
+            # in updated_at order, so SQLite needs no sort over the whole backlog and
+            # stops as soon as the batch is full. With an IN list over the states it
+            # sorts every candidate, subqueries included, before the first row.
+            for state in PURGE_STATES:
+                if len(ids) >= batch:
+                    break
+                cursor = self._conn.execute(PURGE_SELECT, purge_select_params(state, cutoff))
+                # Read lazily, so skipped jobs do not shorten the batch.
+                try:
+                    for row in cursor:
+                        if skip is not None and skip(row["id"]):
+                            continue
+                        ids.append((row["id"],))
+                        if len(ids) >= batch:
+                            break
+                finally:
+                    cursor.close()
+            # The ledger invariant says every billed turn is ledgered already; ledger any
+            # that is not before its row goes, so /savings can never lose a billed turn.
+            for (job_id,) in ids:
+                for turn in self._conn.execute(
+                    """SELECT id FROM turns WHERE job_id = ? AND ledgered = 0
+                       AND usage IS NOT NULL AND finished_at IS NOT NULL
+                       ORDER BY finished_at, id""",
+                    (job_id,),
+                ).fetchall():
+                    self._ledger_turn(int(turn["id"]))
+            self._conn.executemany("DELETE FROM deliveries WHERE job_id = ?", ids)
+            self._conn.executemany("DELETE FROM turns WHERE job_id = ?", ids)
+            self._conn.executemany("DELETE FROM jobs WHERE id = ?", ids)
+        return len(ids)
+
+    def checkpoint_truncate(self) -> tuple[int, int, int]:
+        """Copy the -wal file into the database and truncate it to zero bytes.
+
+        Returns SQLite's (busy, log frames, checkpointed frames). busy is 1 when a reader
+        kept the log from being reset; the broker has one connection, so it is 0 in
+        practice. Without WAL (an in-memory database) it returns (0, -1, -1).
+        """
+        with self._lock:
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return int(row[0]), int(row[1]), int(row[2])
 
     # Deliveries
 
@@ -735,3 +1029,69 @@ class Store:
                     delivery_id,
                 ),
             )
+
+    # Poller progress (GET /health). Counts only; these never return ids or content.
+
+    def next_due_at(self, *, exclude: frozenset[int] | set[int] = frozenset()) -> float | None:
+        """Earliest ``next_poll_at`` of a pollable turn, ignoring the ``exclude`` ids."""
+        states = [s.value for s in ACTIVE]
+        marks = ",".join("?" for _ in states)
+        skip = sorted(exclude)
+        not_in = f"AND id NOT IN ({','.join('?' for _ in skip)})" if skip else ""
+        with self._lock:
+            row = self._conn.execute(
+                f"""SELECT MIN(next_poll_at) FROM turns WHERE state IN ({marks})
+                    AND vendor_id IS NOT NULL AND next_poll_at IS NOT NULL
+                    {not_in}""",  # noqa: S608
+                (*states, *skip),
+            ).fetchone()
+        return float(row[0]) if row[0] is not None else None
+
+    def count_due_turns(self, now: float) -> int:
+        """Pollable turns whose poll time has passed, fetched right now or not."""
+        states = [s.value for s in ACTIVE]
+        marks = ",".join("?" for _ in states)
+        with self._lock:
+            row = self._conn.execute(
+                f"""SELECT COUNT(*) FROM turns WHERE state IN ({marks})
+                    AND vendor_id IS NOT NULL AND next_poll_at IS NOT NULL
+                    AND next_poll_at <= ?""",  # noqa: S608
+                (*states, now),
+            ).fetchone()
+        return int(row[0])
+
+    def overdue_turn_stats(
+        self, now: float, grace_seconds: float, time_scales: dict[str, float]
+    ) -> tuple[int, float | None]:
+        """Count pollable turns past their window plus grace, and the earliest overdue time.
+
+        A turn is overdue from ``submitted_at + (target_hours * 3600 + grace) / scale``,
+        with the provider's ``time_scale`` (1.0 for a provider that is not configured),
+        the same rule as ``Poller._overdue``. Reads active turns only, through the
+        ``turns_due`` index on state.
+        """
+        states = [s.value for s in ACTIVE]
+        marks = ",".join("?" for _ in states)
+        names = sorted(time_scales)
+        cases = " ".join("WHEN ? THEN ?" for _ in names)
+        scale = f"(CASE j.provider {cases} ELSE 1.0 END)" if names else "1.0"
+        pairs = [v for n in names for v in (n, float(time_scales[n]))]
+        with self._lock:
+            row = self._conn.execute(
+                f"""SELECT COUNT(*), MIN(overdue_at) FROM (
+                        SELECT t.submitted_at + (t.target_hours * 3600 + ?) / {scale}
+                            AS overdue_at
+                        FROM turns t JOIN jobs j ON j.id = t.job_id
+                        WHERE t.state IN ({marks}) AND t.vendor_id IS NOT NULL)
+                    WHERE overdue_at < ?""",  # noqa: S608
+                (grace_seconds, *pairs, *states, now),
+            ).fetchone()
+        return int(row[0]), (float(row[1]) if row[1] is not None else None)
+
+    def count_pending_deliveries(self) -> int:
+        """Webhook deliveries still waiting to be sent (index ``deliveries_due``)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM deliveries WHERE state = 'pending'"
+            ).fetchone()
+        return int(row[0])

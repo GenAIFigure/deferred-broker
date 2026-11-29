@@ -4,7 +4,7 @@ A small HTTP service that sends LLM work to the discounted deferred tiers of Ope
 
 Why: deferred tiers cost 30 to 50 percent less than standard processing, but each vendor has its own request fields, status names, follow-up rules and time targets. The broker hides that behind one job API with a fixed state machine, keeps all state in SQLite, and sends a signed webhook when a job needs you.
 
-Version 1.1.0. OpenAI completion windows are a public beta; see [Limits](#limits).
+Version 1.2.0. OpenAI completion windows are a public beta; see [Limits](#limits).
 
 ## Quickstart
 
@@ -143,11 +143,32 @@ OpenAI follow-ups send `previous_response_id` and reuse exactly what the first t
 curl -s 'localhost:8080/savings?since=2026-11-01T00:00:00Z' -H "Authorization: Bearer $BROKER_API_TOKEN"
 ```
 
-Totals per provider and tier: `jobs`, `turns`, `unpriced_turns`, `tokens` (input, cached input, output, thinking, tool use), `standard_cost_usd`, `actual_cost_usd` and `savings_usd`, plus `price_table_date` and a note that the figures are list-price savings from vendor usage, not invoice figures. The report reads the turns with usage in one query and does the pricing in a worker thread, off the event loop.
+Totals per provider and tier: `jobs`, `turns`, `unpriced_turns`, `tokens` (input, cached input, output, thinking, tool use), `standard_cost_usd`, `actual_cost_usd` and `savings_usd`, plus `price_table_date`, `operator_price_version` (`null` without an operator price file) and a note that the figures are list-price savings from vendor usage, not invoice figures.
+
+The report is computed from the savings ledger (see [Savings method](#savings-method)), so it stays the same after a [retention purge](#retention). `since` counts whole UTC days: the day that contains `since` and every later day. `counted_from` gives the start of that day (`null` without `since`); `since` is echoed as given. A job counts in `jobs` on the UTC day of its first billed turn, so a `since` that splits a multi-day job counts its later turns but not the job. The ledger is read in one query in a worker thread, off the event loop.
 
 ### Health: `GET /health`
 
-`{"status": "ok", "db": "ok"}`, or `503` when the database is unreachable. No auth, no configuration details. It does not report poller progress.
+No auth. Counts and ages only: never job ids, vendor ids, URLs, models, providers, tenant metadata or error text.
+
+```json
+{"status": "ok", "db": "ok",
+ "poller": {"last_scan_age_seconds": 0.4, "in_flight": 2, "due": 3, "overdue": 1,
+            "oldest_overdue_seconds": 740.0, "webhook_queue": 0}}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok`, or `degraded` with HTTP `503` |
+| `db` | `ok` or `unreachable` |
+| `poller.last_scan_age_seconds` | Seconds since the dispatcher last completed a scan; `null` before the first scan |
+| `poller.in_flight` | Vendor fetches running now |
+| `poller.due` | Active turns whose poll time has passed, in flight or not |
+| `poller.overdue` | Active turns past their target plus `BROKER_OVERDUE_GRACE_SECONDS` |
+| `poller.oldest_overdue_seconds` | How long the most overdue turn has been overdue; `null` when none |
+| `poller.webhook_queue` | Webhook deliveries still pending |
+
+`503` when the database is unreachable, when a count query fails, or when the dispatcher has not completed a scan for longer than max(60 s, 10 x `BROKER_POLL_SCAN_SECONDS`), counted from startup before the first scan. The counts come from a snapshot at most 5 seconds old, so frequent calls never make the broker run the count queries more than once per 5 seconds; `in_flight` and `last_scan_age_seconds` are live. The counts are `null` when the database is unreachable or a count query fails; a failed count attempt is also kept for 5 seconds, so `/health` answers `503` without querying again during that time.
 
 ### API schema: `GET /openapi.json`
 
@@ -169,6 +190,7 @@ Environment variables only. Secrets are held as `SecretStr` and never written to
 | `BROKER_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` (any case); logs are JSON lines on stdout, with redaction, also the `uvicorn` and `uvicorn.access` logs under uvicorn |
 | `BROKER_MAX_OUTPUT_TOKENS` | `4096` | Cap for `max_output_tokens` per turn; a larger request value gets `422` |
 | `BROKER_MAX_BODY_BYTES` | `1048576` | Largest accepted API request body (at least 1024); larger bodies get `413`. It applies before the field limits, so raise it for inputs near the 1,000,000 character limit or with long instructions |
+| `BROKER_PRICE_FILE` | unset | Path of an [operator price file](#operator-price-file), read once at startup. An invalid, missing or oversized file stops startup with the problem in the message |
 | `BROKER_FAKE_ENABLED` | `true` | Enable the fake provider |
 | `BROKER_FAKE_SPEED` | `60` | Fake simulated seconds per wall second; also scales poll delays for fake jobs |
 | `OPENAI_API_KEY` | unset | Enables the OpenAI provider |
@@ -176,15 +198,19 @@ Environment variables only. Secrets are held as `SecretStr` and never written to
 | `GOOGLE_PROJECT_ID` | unset | Google project; the Google provider needs this plus a credential route |
 | `GOOGLE_ACCESS_TOKEN` | unset | Static OAuth access token (tests, short runs; it is not refreshed) |
 | `BROKER_GOOGLE_ADC` | `false` | Use Application Default Credentials with refresh (needs the `google` extra, included in the image) |
-| `BROKER_POLL_SCAN_SECONDS` | `1` | How often the poller looks for due turns |
+| `BROKER_POLL_SCAN_SECONDS` | `1` | Longest time the poll dispatcher sleeps before it looks for due turns again |
 | `BROKER_POLL_START_SECONDS` | `5` | Minimum first poll delay |
 | `BROKER_POLL_FACTOR` | `2` | Backoff factor per unchanged poll |
 | `BROKER_POLL_CAP_SECONDS` | `900` | Maximum poll delay (raised to the window-based start when that is larger) |
 | `BROKER_POLL_WINDOW_FRACTION` | `0.01` | First delay is at least this fraction of the window: 72 s for 2h, 288 s for 8h, 864 s for Google 24h |
-| `BROKER_POLL_CONCURRENCY` | `8` | Parallel vendor fetches |
+| `BROKER_POLL_CONCURRENCY` | `8` | Vendor fetches in flight at once (one per turn), 1 to 256 |
 | `BROKER_POLL_MAX_NOT_FOUND` | `5` | Consecutive vendor `404` answers on a fetch after which the turn and job become `failed` |
 | `BROKER_POLL_MAX_FETCH_FAILURES` | `200` | Consecutive failed fetches of any kind (at least 1) after which the turn and job become `failed`; at the default 900 s cap this is one to two days of polling |
+| `BROKER_POLL_FETCH_TIMEOUT_SECONDS` | `90` | Total time one vendor fetch may take (greater than 0, at most 3600). A fetch that hits it counts as a failed fetch |
 | `BROKER_OVERDUE_GRACE_SECONDS` | `1800` | A turn still running after its target plus this grace is flagged `overdue` |
+| `BROKER_RETENTION_DAYS` | unset (off) | Purge finished jobs whose last update is older than this many days (greater than 0, fractions allowed). Must be at least `BROKER_WEBHOOK_MAX_AGE_SECONDS` / 86400 + 1, so 2 days with the defaults. See [Retention](#retention) |
+| `BROKER_PURGE_INTERVAL_SECONDS` | `3600` | Time between purge runs (at least 60); the first run is about 30 s after startup |
+| `BROKER_PURGE_BATCH` | `500` | Jobs deleted per transaction (1 to 2000); batches repeat until a short one |
 | `BROKER_WEBHOOK_SECRET` | unset | Signing secret for outbound webhooks; required when a job sets `webhook_url`. `whsec_<base64>` is decoded, any other value is used as raw bytes. A `whsec_` value that is not valid base64 or holds no bytes stops startup with an error that names the variable, not the value |
 | `BROKER_WEBHOOK_INCLUDE_OUTPUT` | `false` | Add `output_text` to webhook payloads |
 | `BROKER_WEBHOOK_ALLOW_HTTP` | `false` | Allow `http` webhook URLs (local tests only, warns at startup) |
@@ -210,15 +236,71 @@ Environment variables only. Secrets are held as `SecretStr` and never written to
 | google | `deferred` | 24 h | 50 % | the 11 models on the Deferred page |
 | fake | all five | mirrors the above | mirrors the above | `fake-*` |
 
-Sources and the check date (2026-11-28) are in `src/deferred_broker/tiers.py` and `src/deferred_broker/prices.json`.
+Sources and the check date (2026-11-28) are in `src/deferred_broker/tiers.py` and `src/deferred_broker/prices.json`. An [operator price file](#operator-price-file) can add models to the `2h`, `8h` and `deferred` lists and limit which models each provider accepts.
 
 Planning assumption: a job with `turns_expected` turns needs at most `target_hours * turns_expected` hours, because each turn starts after the previous one finished and each vendor target applies per request. Candidate tiers whose planned hours fit before the deadline compete on estimated cost; ties go to the shorter target. With `provider: auto` the candidates come from every enabled provider in the model map. The decision and its reason are stored on the job.
 
 The estimate uses `characters / 4` for input tokens and `max_output_tokens` as the output upper bound. One turn is priced and the cost multiplied by `turns_expected`, so per-turn rules such as the `gemini-3.1-pro-preview` long-context rate apply per turn. It is a planning number, not a forecast.
 
+## Operator price file
+
+`BROKER_PRICE_FILE` points at a JSON file that adds or overrides model prices on top of the built-in `prices.json`, adds models to the tiers that have a fixed model list, and limits which models each provider accepts. The file is read and validated once at startup; the broker refuses to start on any problem and names it, for example `BROKER_PRICE_FILE: models[3].input_usd_per_mtok: must be a decimal string such as "2.50"`. Messages never repeat a price value. A startup log line `prices loaded` gives the versions and counts, without prices. In the container, mount the file read-only (for example at `/config/prices.json`) and set the variable to that path.
+
+[`examples/prices.operator.example.json`](examples/prices.operator.example.json):
+
+```json
+{
+  "version": "example-2026-11-29",
+  "models": [
+    {"provider": "openai", "model": "gpt-6.3-example",
+     "input_usd_per_mtok": "3.00", "cached_input_usd_per_mtok": "0.15",
+     "cache_write_30m_usd_per_mtok": "3.75", "cache_write_12h_usd_per_mtok": null,
+     "output_usd_per_mtok": "15.00",
+     "effective_from": null, "effective_until": "2027-01-01T00:00:00Z",
+     "source_url": "https://developers.openai.com/api/docs/pricing", "checked_on": "2026-11-29"},
+    {"provider": "openai", "model": "gpt-6.3-example",
+     "input_usd_per_mtok": "2.50", "cached_input_usd_per_mtok": "0.125",
+     "cache_write_30m_usd_per_mtok": "3.125", "cache_write_12h_usd_per_mtok": null,
+     "output_usd_per_mtok": "12.50",
+     "effective_from": "2027-01-01T00:00:00Z", "effective_until": null,
+     "source_url": "https://developers.openai.com/api/docs/pricing", "checked_on": "2026-11-29"},
+    {"provider": "google", "model": "gemini-3.5-flash",
+     "input_usd_per_mtok": "1.20", "cached_input_usd_per_mtok": "0.12",
+     "output_usd_per_mtok": "7.20", "effective_from": null, "effective_until": null,
+     "source_url": "contract EX-2026-001, price schedule B", "checked_on": "2026-11-29"}
+  ],
+  "tier_models": {"openai/2h": ["gpt-6.3-example"]},
+  "allowed_models": {"openai": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-example"]}
+}
+```
+
+The model id and prices in the example are illustrative, not vendor facts.
+
+Keys (only `version` is required):
+
+- `version`: your own label, 1 to 64 characters. `/savings` shows it as `operator_price_version`.
+- `models`: price entries with the fields of `prices.json` `models`. Required: `provider`, `model`, `input_usd_per_mtok`, `cached_input_usd_per_mtok`, `output_usd_per_mtok`, `effective_from`, `effective_until`, `source_url`, `checked_on`. Optional: `cache_write_30m_usd_per_mtok`, `cache_write_12h_usd_per_mtok`, `long_context_threshold`, `long_context_input_usd_per_mtok`, `long_context_cached_input_usd_per_mtok`, `long_context_output_usd_per_mtok`.
+- `tier_models`: a tier key (`openai/2h`, `openai/8h`, `google/deferred`, or a `fake/*` tier with a model list) mapped to models that this tier accepts in addition to its built-in list. The tier's discount and token classes then apply to them. Tiers that accept any model of their provider (`openai/soonest`, `google/standard`) cannot be named. Add a model here only when the vendor documents it for that tier; the broker cannot check that.
+- `allowed_models`: a provider mapped to a non-empty list of model ids. For a listed provider, `POST /jobs` accepts only those models: an explicit provider gets `422` naming the model, and `provider: auto` skips that candidate (the decision reason says so, and `422` when none is left). Providers that are not listed accept any model, as before.
+- `tiers` is refused: tier discounts follow the vendor and come only from `prices.json`.
+
+Override rule: when the file has any entry for a (provider, model), those entries replace every built-in entry for that model, all its dated periods included. All other built-in entries stay. The operator entries must cover every instant that the built-in entries of that model covered; otherwise startup is refused and the message names the model and the uncovered period, so restate the current price when you add a future one. This keeps a turn from becoming unpriced (and frozen that way in the savings ledger) by accident. Each price keeps its own `effective_from`, `effective_until`, `source_url` and `checked_on`, and is marked as coming from the operator.
+
+Validation (also applied to the built-in `prices.json` at every startup):
+
+- Valid UTF-8 JSON of at most 1 MiB, a regular file; no duplicate keys, no `NaN` or `Infinity`, no unknown keys at any level.
+- `provider` is `openai`, `google` or `fake`; model ids are 1 to 128 characters from `A-Z a-z 0-9 . _ : / @ -`.
+- Prices are decimal strings such as `"2.50"`: JSON numbers, exponents and signs are refused, at most 12 digits before and after the point, at least 0 and below 100000.
+- `long_context_threshold` is `null` or a positive integer, and required when a long-context price is set.
+- `effective_from` and `effective_until` are `null` or an ISO 8601 instant with a UTC offset or `Z` (`"2026-12-01T00:00:00Z"`); times without an offset and plain dates are refused, and `effective_from` must be before `effective_until`. The periods of one model must not overlap (from inclusive, until exclusive, `null` open-ended); a gap means "price unknown".
+- `source_url` is 1 to 500 characters without control characters; a URL is recommended, a contract reference is allowed. `checked_on` is `YYYY-MM-DD`.
+- `tier_models` and `allowed_models` lists are non-empty and hold no duplicates. To refuse every model of a provider, disable the provider.
+
+Limits and additions apply when a job is accepted at `POST /jobs`. `POST /jobs/{id}/continue` keeps working for an existing job whose model is no longer allowed, and the job keeps the tier it was accepted on. The job view (`GET /jobs/{id}`) prices past turns with the table loaded now; `/savings` keeps the price of the day (see below).
+
 ## Savings method
 
-Cost per turn comes from the vendor `usage` of that turn and the entry of `prices.json` in force at the time the broker saw the turn finish. Entries carry `effective_from` (inclusive) and `effective_until` (exclusive), applied at 00:00 UTC. Savings are standard cost minus tier cost. All maths uses `Decimal`; rounding to six decimals happens only on output. The table is dated 2026-11-28 and holds only prices seen on the vendor pages that day.
+Cost per turn comes from the vendor `usage` of that turn and the price entry (built-in or operator) in force at the time the broker saw the turn finish. When a turn finishes with usage, its tokens and costs are added to a savings ledger in the same SQLite transaction as the turn update: one row per UTC day, provider, tier and model, with exact Decimal sums. `/savings` reads only that ledger. Ledger rows are frozen: a later price table or operator price file does not change them, and a turn that was unpriced when it finished stays unpriced. On the first start of 1.2.0 the ledger is filled from the billed turns of an existing database, priced with the table loaded then. Entries carry `effective_from` (inclusive) and `effective_until` (exclusive), applied at 00:00 UTC. Savings are standard cost minus tier cost. All maths uses `Decimal`; rounding to six decimals happens only on output. The table is dated 2026-11-28 and holds only prices seen on the vendor pages that day.
 
 | Token class | OpenAI | Google |
 |---|---|---|
@@ -239,7 +321,20 @@ Notes:
 - Google grounding with Google Search or Maps is billed per grounding query on the [pricing page](https://cloud.google.com/model-garden/pricing) (checked 29 Nov 2026), outside token usage. The broker does not count those fees.
 - Fake models have their own prices, labelled as fake in the table.
 
-These are list-price savings computed from vendor usage, not invoice figures. Contract discounts, credits, taxes and vendor billing rules (for example, Google does not bill a single-call turn that fails) are not applied; the broker counts whatever usage the vendor reports.
+These are list-price savings computed from vendor usage, not invoice figures. Contract discounts, credits, taxes and vendor billing rules (for example, Google does not bill a single-call turn that fails) are not applied, unless you put contract prices in an operator price file; the broker counts whatever usage the vendor reports.
+
+## Retention
+
+Off by default: without `BROKER_RETENTION_DAYS` nothing is ever deleted. With it set, a background task deletes finished jobs (`completed`, `failed`, `cancelled`, `incomplete`) whose last update is older than the retention period, oldest first within each of those states, together with their turns (instructions, metadata, `tools`, `vendor_options`, outputs, tool calls, usage) and webhook delivery records. It runs about 30 seconds after startup and then every `BROKER_PURGE_INTERVAL_SECONDS`, in batches of `BROKER_PURGE_BATCH` jobs, one transaction per batch on the event loop with a short pause between batches.
+
+Kept, however old:
+
+- jobs in `submitting`, `queued`, `in_progress`, `cancelling`, `requires_action` or `requires_continuation`;
+- a finished job with a pending webhook delivery, until it is delivered or given up;
+- a `completed` job with a follow-up turn in flight, and any job whose continue or cancel is running at that moment;
+- the savings ledger, so `/savings` is the same before and after a purge.
+
+After a purge, `GET /jobs/{id}` gives `404` and the job's `Idempotency-Key` can be used again: a retry with that key creates a new job. `PRAGMA secure_delete` is on, so deleted rows are overwritten in the database file, and after a run that deleted jobs the broker checkpoints and truncates the write-ahead log, so the deleted content is not left in the `-wal` file either. The database file does not shrink; SQLite reuses the freed pages. The idempotency window of a job therefore ends with its retention.
 
 ## States
 
@@ -251,7 +346,9 @@ Broker states: `submitting` (broker only), `queued`, `in_progress`, `requires_ac
 
 After the sweep, startup reconciliation looks for jobs still `queued`, `in_progress` or `cancelling` whose newest turn with a vendor id has already finished, which a stop between the turn write and the job write in an older version could leave. Each such job gets the state and error of that turn and its webhook is queued; a warning logs the number of jobs fixed. Each recorded poll outcome (turn, job state, webhook, next poll), and each group of writes on submit, continue and cancel, is one SQLite transaction, so a stop leaves all of it or none.
 
-A failed fetch is counted per turn and shown at once in the job's `last_error` (sanitised), with the number of consecutive failures; the next successful fetch clears it. After `BROKER_POLL_MAX_NOT_FOUND` consecutive vendor `404` answers (for example a Google interaction past its 7-day retention) the turn and the job become `failed` with an error that says so, and the `job.failed` webhook fires. After `BROKER_POLL_MAX_FETCH_FAILURES` consecutive failed fetches of any kind (for example a revoked key), `404` answers included, the turn and the job become `failed` with the count and the last sanitised error, and `job.failed` fires; the vendor may still finish the turn. Each fetch has a total limit of 90 seconds, and a fetch that hits it counts as a failure. A job whose provider is no longer configured on the broker is not polled; its `last_error` says so, and the broker checks again at the poll cap. Poll and webhook backoff are computed so that they cannot overflow, however many attempts a turn or delivery has.
+A failed fetch is counted per turn and shown at once in the job's `last_error` (sanitised), with the number of consecutive failures; the next successful fetch clears it. After `BROKER_POLL_MAX_NOT_FOUND` consecutive vendor `404` answers (for example a Google interaction past its 7-day retention) the turn and the job become `failed` with an error that says so, and the `job.failed` webhook fires. After `BROKER_POLL_MAX_FETCH_FAILURES` consecutive failed fetches of any kind (for example a revoked key), `404` answers included, the turn and the job become `failed` with the count and the last sanitised error, and `job.failed` fires; the vendor may still finish the turn. Each fetch has a total limit of `BROKER_POLL_FETCH_TIMEOUT_SECONDS` (90 seconds by default), and a fetch that hits it counts as a failure and backs off like any other.
+
+Polling is scheduled per turn. Each turn keeps its own next poll time; the dispatcher starts one fetch per due turn, oldest due first, up to `BROKER_POLL_CONCURRENCY` at once, and never waits for a running fetch before it starts the next due turn, so one slow vendor answer delays only its own job. A turn is never fetched twice at once. The dispatcher looks again when a fetch finishes, on an inbound OpenAI event, at the earliest next poll time, and at least every `BROKER_POLL_SCAN_SECONDS`. On shutdown, fetches in flight are cancelled and those turns are polled again after the restart. A job whose provider is no longer configured on the broker is not polled; its `last_error` says so, and the broker checks again at the poll cap. Poll and webhook backoff are computed so that they cannot overflow, however many attempts a turn or delivery has.
 
 Allowed moves, enforced in `src/deferred_broker/states.py`:
 
@@ -317,7 +414,7 @@ The same scheme verifies inbound OpenAI events. The secret handling (`whsec_` pr
 - Tools and vendor options, OpenAI (checked 29 Nov 2026): `tools` go into the create body as written, in the Responses format (`{"type": "function", "name", "description", "parameters", "strict"}`), on every turn; the follow-up sample in the [function calling guide](https://developers.openai.com/api/docs/guides/function-calling) passes `tools` again with `previous_response_id`. `vendor_options` accepts `tool_choice`, `parallel_tool_calls`, `reasoning`, `text`, `temperature` and `top_p`, each a create body parameter in the [Responses create reference](https://developers.openai.com/api/docs/api-reference/responses/create).
 - Tools and vendor options, Google (checked 29 Nov 2026 on the [Interactions API reference](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/interactions-api)): `tools` go into the top-level `tools` field as written, in the Interactions format (`{"type": "function", "name", "description", "parameters"}`), on every turn, a resume included. `vendor_options` accepts top-level `response_format` and `generation_config`; inside `generation_config` only `temperature`, `top_p`, `seed`, `stop_sequences`, `thinking_level`, `thinking_summaries` and `tool_choice` (the reference lists `tool_choice` inside `GenerationConfig`). The broker merges it with its own `max_output_tokens`, and the broker's value wins.
 - Any other `vendor_options` key gets `422` naming the allowed keys, so the broker's own fields (model, input, background, store, service tier, stream, window options, previous id, continuation token, instructions, `max_output_tokens`) cannot be overridden. The broker checks only these keys, not their values or the tool declarations; the vendor does, and a vendor `400` becomes `422`.
-- Create calls are retried only when they cannot have reached the vendor (connect errors, pool timeouts) or the vendor answered `429`. A timeout or dropped connection after the request was sent is never retried, because a second create could start a second billed job; the API then returns `502` saying the outcome is unknown. Vendor `5xx` on create is not retried either. A vendor `429` that remains after the retries is returned as `429`. Each create has a total limit of 150 seconds, each fetch one of 90 seconds; httpx timeouts apply per read only. Reads are retried by the poller on its normal backoff; fetch errors show in the job's `last_error`, and repeated vendor `404` answers or `BROKER_POLL_MAX_FETCH_FAILURES` consecutive failures fail the turn (see [States](#states)).
+- Create calls are retried only when they cannot have reached the vendor (connect errors, pool timeouts) or the vendor answered `429`. A timeout or dropped connection after the request was sent is never retried, because a second create could start a second billed job; the API then returns `502` saying the outcome is unknown. Vendor `5xx` on create is not retried either. A vendor `429` that remains after the retries is returned as `429`. Each create has a total limit of 150 seconds, each fetch one of `BROKER_POLL_FETCH_TIMEOUT_SECONDS` (90 by default); httpx timeouts apply per read only. Reads are retried by the poller on its normal backoff; fetch errors show in the job's `last_error`, and repeated vendor `404` answers or `BROKER_POLL_MAX_FETCH_FAILURES` consecutive failures fail the turn (see [States](#states)).
 - No streaming in v1.
 
 ## Limits
@@ -329,9 +426,11 @@ The same scheme verifies inbound OpenAI events. The secret handling (`whsec_` pr
 - A vendor `404` on a known id (for example a Google interaction past its 7-day retention) fails the turn and the job after `BROKER_POLL_MAX_NOT_FOUND` consecutive answers. Other fetch errors are polled at the capped backoff, show in `last_error`, and fail the turn and the job after `BROKER_POLL_MAX_FETCH_FAILURES` consecutive failures, although the vendor may still finish the turn.
 - One process per database file (one uvicorn worker). SQLite and the per-job locks are process-local; the image starts uvicorn with `--workers 1`.
 - `POST /jobs` and `POST /jobs/{id}/continue` store the new turn as `submitting` before the vendor call. A process stop during the call cannot be fully closed, because the vendor offers no idempotent create: the startup sweep then marks the turn `failed` and, for a follow-up, keeps the job's state and sets `last_error` to say the vendor may have started and billed a turn the broker does not track. A vendor timeout after the request was sent is reported the same way (`502`, outcome unknown).
-- Model eligibility lists and prices are compiled into the package (`tiers.py`, `prices.json`). A model that becomes eligible, or a price change, needs a new release.
-- No retention or purge. SQLite keeps job instructions, metadata, `tools`, `vendor_options`, model output, tool calls and webhook payloads in plain text until you remove the file. Job input, follow-up input and tool results are sent to the vendor but not stored.
-- `/health` reports only whether the database is reachable, not poller or webhook progress.
+- The built-in model lists and prices are compiled into the package (`tiers.py`, `prices.json`). An [operator price file](#operator-price-file) can add models and prices and limit models without a release, but not change tier discounts or target hours. Model limits apply when a job is accepted, not to `/continue` on an existing job.
+- `/savings` counts whole UTC days for `since`, and its costs are frozen at the prices in force when each turn finished. Turns finished before an upgrade to 1.2.0 are priced with the table loaded at that first start.
+- Without `BROKER_RETENTION_DAYS`, SQLite keeps job instructions, metadata, `tools`, `vendor_options`, model output, tool calls and webhook payloads in plain text until you remove the file. Job input, follow-up input and tool results are sent to the vendor but not stored. With retention on, copies made before a purge (backups, file system snapshots) still hold the deleted data, and each purge batch briefly holds the database, so a very large `BROKER_PURGE_BATCH` delays API requests (about 0.08 s for 500 jobs with 20 KB outputs in a local measurement).
+- Polling concurrency is bounded: with every slot held by a slow vendor fetch, other due turns wait until a slot frees or a fetch reaches `BROKER_POLL_FETCH_TIMEOUT_SECONDS`.
+- `/health` counts come from a snapshot up to 5 seconds old. Purge counts are not reported.
 - OpenAI documents a minimum of 16 for `max_output_tokens`. The broker does not enforce it; the vendor `400` becomes `422`.
 - `fake` jobs count in `/savings` under provider `fake`. The fake provider is enabled by default (`BROKER_FAKE_ENABLED=true`); set it to `false` to refuse new fake jobs.
 - The Google Deferred model list follows the Deferred page (11 models, updated 24 Nov 2026); the 16 Nov release note names only nine.
@@ -356,7 +455,8 @@ The same scheme verifies inbound OpenAI events. The secret handling (`whsec_` pr
 - Inbound OpenAI events are verified over the raw body with a constant-time compare and a 300 second window, and only trigger a re-fetch.
 - The container runs as uid 10001 on a read-only root filesystem with all capabilities dropped; data lives in the `/data` volume.
 - Pinned build inputs (read on 29 Nov 2026): the `Dockerfile` pins `python:3.12-slim` (Python 3.12.16 on Debian trixie) and the uv image (0.13.0) by digest, and CI pins `actions/checkout` (v7.0.1) and `astral-sh/setup-uv` (v10.4.0) by commit SHA. Update a tag and its digest or SHA together.
-- Configuration errors never echo the rejected value, so a mistyped secret does not end up in startup logs.
+- Configuration errors never echo the rejected value, so a mistyped secret does not end up in startup logs. Operator price file errors name the place and the rule, never a price value.
+- `/health` needs no token and therefore shows only counts, ages and a status, from a cached snapshot, so an unauthenticated caller can neither read job data nor make the broker run its count queries more often than every 5 seconds.
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 

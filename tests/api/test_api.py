@@ -21,7 +21,9 @@ async def test_health_needs_no_auth_and_leaks_no_config(make_settings, clock):
     async with running(make_settings(), providers=fake(clock), clock=clock) as (client, _):
         response = await client.get("/health")
         assert response.status_code == 200
-        assert response.json() == {"status": "ok", "db": "ok"}
+        body = response.json()
+        assert (body["status"], body["db"]) == ("ok", "ok")
+        assert set(body) == {"status", "db", "poller"}
 
 
 async def test_auth_required_everywhere_else(make_settings, clock):
@@ -257,7 +259,8 @@ async def test_savings_report(make_settings, clock):
         assert by_tier["8h"]["tokens"]["input"] == 2000
         assert by_tier["8h"]["standard_cost_usd"] == "0.005640"
         assert by_tier["8h"]["savings_usd"] == "0.002240"
-        later = Clock(clock() + 10).now
+        # since counts whole UTC days (the savings ledger), so take the next day's start.
+        later = Clock((clock() // 86400 + 1) * 86400).now
         from deferred_broker.api import iso
 
         empty = (await client.get("/savings", params={"since": iso(later)}, headers=AUTH)).json()
@@ -269,7 +272,9 @@ async def test_health_reports_unreachable_database(make_settings, clock):
         app.state.store._conn.close()
         response = await client.get("/health")
         assert response.status_code == 503
-        assert response.json() == {"status": "degraded", "db": "unreachable"}
+        body = response.json()
+        assert (body["status"], body["db"]) == ("degraded", "unreachable")
+        assert body["poller"]["due"] is None
         app.state.store._conn = __import__("sqlite3").connect(":memory:")
 
 

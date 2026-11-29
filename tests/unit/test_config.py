@@ -144,3 +144,29 @@ def test_ports_and_log_level_accepted():
     )
     assert s.webhook_allowed_ports == frozenset({443, 8443})
     assert s.log_level == "DEBUG"
+
+
+@pytest.mark.parametrize("bad", ["inf", "Infinity", "nan", "3601", "0", "-1"])
+def test_fetch_timeout_is_finite_and_at_most_an_hour(bad):
+    with pytest.raises(ValidationError):
+        Settings.from_env({"BROKER_API_TOKEN": TOKEN, "BROKER_POLL_FETCH_TIMEOUT_SECONDS": bad})
+
+
+def test_fetch_timeout_limits_are_accepted():
+    env = {"BROKER_API_TOKEN": TOKEN}
+    assert Settings.from_env(env).poll_fetch_timeout_seconds == 90.0
+    top = Settings.from_env({**env, "BROKER_POLL_FETCH_TIMEOUT_SECONDS": "3600"})
+    assert top.poll_fetch_timeout_seconds == 3600.0
+
+
+@pytest.mark.parametrize("bad", ["0", "257", "100000"])
+def test_poll_concurrency_is_bounded(bad):
+    # due_turns and next_due_at bind one SQL variable per turn in flight.
+    with pytest.raises(ValidationError):
+        Settings.from_env({"BROKER_API_TOKEN": TOKEN, "BROKER_POLL_CONCURRENCY": bad})
+
+
+def test_poll_concurrency_limits_are_accepted():
+    env = {"BROKER_API_TOKEN": TOKEN}
+    assert Settings.from_env(env).poll_concurrency == 8
+    assert Settings.from_env({**env, "BROKER_POLL_CONCURRENCY": "256"}).poll_concurrency == 256

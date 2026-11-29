@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-import json
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
 from decimal import Decimal
-from importlib import resources
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from deferred_broker.providers.base import Usage
+
+if TYPE_CHECKING:
+    from deferred_broker.price_file import OperatorPrices
 
 MTOK = Decimal(1_000_000)
 MONEY_PLACES = Decimal("0.000001")
 PRICE_UNKNOWN = "price unknown"
+# Token classes of PriceTable.cost; tier rows name the ones their discount applies to.
+TOKEN_CLASSES = ("input", "cached_input", "cache_write", "output", "thinking", "tool_use")
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,8 @@ class ModelPrice:
     effective_until: float | None
     source_url: str
     checked_on: str
+    # "repository": prices.json; "operator": the BROKER_PRICE_FILE that replaced it.
+    origin: Literal["repository", "operator"] = "repository"
 
 
 @dataclass(frozen=True)
@@ -90,54 +96,67 @@ def pct(value: Decimal | None) -> float | None:
     return None if value is None else float(value.quantize(Decimal("0.01")))
 
 
-def _dec(value: Any) -> Decimal | None:
-    return None if value is None else Decimal(str(value))
-
-
-def _instant(value: str | None) -> float | None:
-    # Unverified: the timezone of vendor price changes; boundaries are applied at 00:00 UTC.
-    return None if value is None else datetime.fromisoformat(value).timestamp()
-
-
 class PriceTable:
-    def __init__(self, data: dict[str, Any]) -> None:
-        self.version: str = data["version"]
-        self.models: list[ModelPrice] = [
-            ModelPrice(
-                provider=m["provider"],
-                model=m["model"],
-                input=Decimal(m["input_usd_per_mtok"]),
-                cached_input=Decimal(m["cached_input_usd_per_mtok"]),
-                cache_write_30m=_dec(m.get("cache_write_30m_usd_per_mtok")),
-                cache_write_12h=_dec(m.get("cache_write_12h_usd_per_mtok")),
-                output=Decimal(m["output_usd_per_mtok"]),
-                long_context_threshold=m.get("long_context_threshold"),
-                long_context_input=_dec(m.get("long_context_input_usd_per_mtok")),
-                long_context_cached_input=_dec(m.get("long_context_cached_input_usd_per_mtok")),
-                long_context_output=_dec(m.get("long_context_output_usd_per_mtok")),
-                effective_from=_instant(m.get("effective_from")),
-                effective_until=_instant(m.get("effective_until")),
-                source_url=m["source_url"],
-                checked_on=m["checked_on"],
-            )
-            for m in data["models"]
-        ]
-        self.tiers: dict[tuple[str, str], TierPrice] = {
-            (t["provider"], t["tier"]): TierPrice(
-                provider=t["provider"],
-                tier=t["tier"],
-                discount=Decimal(t["discount"]),
-                applies_to=frozenset(t["applies_to"]),
-                source_url=t["source_url"],
-                checked_on=t["checked_on"],
-            )
-            for t in data["tiers"]
-        }
+    """The built-in table, with the operator price file merged on top when one is given.
+
+    Both are validated here (see price_file.py); an invalid table raises PriceFileError.
+    """
+
+    def __init__(self, data: Mapping[str, Any], operator: OperatorPrices | None = None) -> None:
+        # price_file imports this module for ModelPrice, so its import waits until here.
+        from deferred_broker import price_file
+
+        builtin = price_file.parse_builtin(data)
+        self.version: str = builtin.version
+        self.tiers: dict[tuple[str, str], TierPrice] = dict(builtin.tiers)
+        self.models: list[ModelPrice] = price_file.merge(builtin, operator)
+        self.operator_version: str | None = None if operator is None else operator.version
+        # Tier key such as "openai/2h" to the models added to its built-in list.
+        self.tier_models: dict[str, frozenset[str]] = (
+            {} if operator is None else dict(operator.tier_models)
+        )
+        # Provider to the only models it accepts; a provider not listed accepts any model.
+        self.allowed_models: dict[str, frozenset[str]] = (
+            {} if operator is None else dict(operator.allowed_models)
+        )
+        builtin_keys = {(e.price.provider, e.price.model) for e in builtin.models}
+        operator_keys = (
+            set()
+            if operator is None
+            else {(e.price.provider, e.price.model) for e in operator.models}
+        )
+        self.overridden: frozenset[tuple[str, str]] = frozenset(operator_keys & builtin_keys)
+        self.added: frozenset[tuple[str, str]] = frozenset(operator_keys - builtin_keys)
 
     @classmethod
     def load_default(cls) -> PriceTable:
-        text = resources.files("deferred_broker").joinpath("prices.json").read_text("utf-8")
-        return cls(json.loads(text))
+        return cls.load(None)
+
+    @classmethod
+    def load(cls, operator_file: str | os.PathLike[str] | None) -> PriceTable:
+        """The built-in table plus the operator file at ``operator_file``, if one is set."""
+        from deferred_broker import price_file
+
+        operator = None if operator_file is None else price_file.read_operator(operator_file)
+        return cls(price_file.builtin_data(), operator)
+
+    def summary(self) -> dict[str, object]:
+        """Versions and counts for the startup log line. No prices."""
+        return {
+            "price_table_version": self.version,
+            "operator_price_version": self.operator_version,
+            "operator_models_overridden": len(self.overridden),
+            "operator_models_added": len(self.added),
+            "tier_models_added": sum(len(m) for m in self.tier_models.values()),
+            "allowed_models_providers": sorted(self.allowed_models),
+        }
+
+    def tier_additions(self, provider: str, tier: str) -> frozenset[str]:
+        return self.tier_models.get(f"{provider}/{tier}", frozenset())
+
+    def model_allowed(self, provider: str, model: str) -> bool:
+        allowed = self.allowed_models.get(provider)
+        return allowed is None or model in allowed
 
     def model_price(self, provider: str, model: str, at: float) -> ModelPrice | None:
         for entry in self.models:

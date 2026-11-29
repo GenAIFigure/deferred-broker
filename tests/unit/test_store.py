@@ -114,7 +114,7 @@ def test_migration_3_upgrades_a_version_2_database(tmp_path):
     conn.commit()
     conn.close()
     store = Store(path)
-    assert store.schema_version() == 3
+    assert store.schema_version() == len(MIGRATIONS)
     job = store.get_job("job_old")
     assert job is not None and job.tools is None and job.vendor_options is None
     rows = store._conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")

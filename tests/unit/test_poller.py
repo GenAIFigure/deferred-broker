@@ -287,12 +287,10 @@ class HangingFetch(FakeProvider):
         raise AssertionError("unreachable")
 
 
-async def test_fetch_has_a_total_time_limit(make_settings, clock, monkeypatch):
-    from deferred_broker import poller as poller_module
-
-    monkeypatch.setattr(poller_module, "FETCH_CALL_LIMIT_SECONDS", 0.05)
+async def test_fetch_has_a_total_time_limit(make_settings, clock):
     hanging = HangingFetch(speed=1, clock=clock)
-    async with running(make_settings(), providers={"fake": hanging}, clock=clock) as (client, app):
+    settings = make_settings(BROKER_POLL_FETCH_TIMEOUT_SECONDS="0.05")
+    async with running(settings, providers={"fake": hanging}, clock=clock) as (client, app):
         job = await submit(client, tier="soonest")
         clock.advance(10)
         await asyncio.wait_for(app.state.poller.run_once(), timeout=5)

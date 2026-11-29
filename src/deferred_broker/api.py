@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import secrets
+import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -31,13 +32,14 @@ from deferred_broker.providers.base import (
 from deferred_broker.ssrf import Resolver, WebhookURLError, validate_url
 from deferred_broker.states import CANCELLABLE, CONTINUABLE, JobState
 from deferred_broker.store import (
-    BilledTurn,
     Job,
     JobSummary,
+    LedgerEntry,
     Store,
     Turn,
     deadline_missed,
     deadline_missed_by,
+    utc_day,
 )
 from deferred_broker.tiers import NoTierFits, choose, estimate_tokens, find_tier
 
@@ -318,11 +320,36 @@ def _load_job(store: Store, job_id: str) -> Job:
 
 @public.get("/health")
 async def health(request: Request) -> JSONResponse:
-    ok = request.app.state.store.ping()
-    return JSONResponse(
-        {"status": "ok" if ok else "degraded", "db": "ok" if ok else "unreachable"},
-        status_code=200 if ok else 503,
-    )
+    """Liveness without a token: counts and ages only, never ids, URLs, models or errors.
+
+    503 when the database is unreachable or the poll dispatcher has not completed a
+    scan for longer than ``poller.stall_threshold`` (``max(60 s, 10 x scan interval)``).
+    Counts come from a snapshot at most ``PROGRESS_TTL_SECONDS`` old.
+    """
+    poller: Poller = request.app.state.poller
+    db_ok = request.app.state.store.ping()
+    counts_ok = db_ok
+    try:
+        progress = poller.progress(with_counts=db_ok)
+    except Exception:
+        # A failing count query is a database problem too; show it, never its text.
+        counts_ok = False
+        progress = poller.progress(with_counts=False)
+    healthy = db_ok and counts_ok and not progress.stalled
+    age, oldest = progress.last_scan_age_seconds, progress.oldest_overdue_seconds
+    body = {
+        "status": "ok" if healthy else "degraded",
+        "db": "ok" if db_ok else "unreachable",
+        "poller": {
+            "last_scan_age_seconds": None if age is None else round(age, 1),
+            "in_flight": progress.in_flight,
+            "due": progress.due,
+            "overdue": progress.overdue,
+            "oldest_overdue_seconds": None if oldest is None else round(oldest, 1),
+            "webhook_queue": progress.webhook_queue,
+        },
+    }
+    return JSONResponse(body, status_code=200 if healthy else 503)
 
 
 @router.post("/jobs", status_code=202)
@@ -659,16 +686,26 @@ async def _continue(job_id: str, body: ContinueJob, request: Request) -> dict[st
     # Recorded before the vendor call, as on POST /jobs: a stop during the call leaves a
     # submitting turn, which the startup sweep marks failed with a note on the job.
     # Between the vendor answer and the vendor_id write below there is no await.
+    # The retention purge skips every job whose lock is held or waited for
+    # (JobLocks.is_busy), and continue_job counts as a user of the lock from before it
+    # waits, so the purge on the event loop cannot remove this job while the request runs.
+    # A purge outside that guard (Store.purge_finished called directly, or a second
+    # process on the same database, which is not supported) still could; then the caller
+    # gets the 404 of a purged job rather than a 500.
     last = store.latest_turn(job_id)
-    assert last is not None
-    turn = store.insert_turn(
-        job_id,
-        last.seq + 1,
-        tier.target_hours,
-        _clock(request),
-        state=JobState.SUBMITTING,
-        max_output_tokens=max_output,
-    )
+    if last is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    try:
+        turn = store.insert_turn(
+            job_id,
+            last.seq + 1,
+            tier.target_hours,
+            _clock(request),
+            state=JobState.SUBMITTING,
+            max_output_tokens=max_output,
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=404, detail="job not found") from None
     try:
         handle = await _vendor_create(provider.continue_(previous.vendor_id, turn_request))
     except ProviderError as exc:
@@ -694,29 +731,43 @@ async def _continue(job_id: str, body: ContinueJob, request: Request) -> dict[st
 @router.get("/savings")
 async def savings(request: Request, since: AwareDatetime | None = None) -> dict[str, Any]:
     _, store, _, prices = _state(request)
-    start = since.timestamp() if since is not None else 0.0
-    # One query and the pricing maths in a worker thread, off the event loop.
-    totals = await asyncio.to_thread(_savings_totals, store, prices, start)
+    start = since.timestamp() if since is not None else None
+    # The ledger keeps one row per UTC day, so ``since`` counts from the start of its day.
+    counted_from = _day_start(start) if start is not None else None
+    # One query and the sums in a worker thread, off the event loop.
+    totals = await asyncio.to_thread(
+        _savings_totals, store, utc_day(start) if start is not None else None
+    )
     return {
-        "since": iso(start) if since is not None else None,
+        "since": iso(start),
+        "counted_from": iso(counted_from),
         "price_table_date": prices.version,
+        # The operator price file loaded now; ledger rows keep the prices of their time.
+        "operator_price_version": prices.operator_version,
         "note": (
-            "List-price savings computed from vendor usage and the repository price table, "
-            "not from invoices. Unpriced turns are counted but excluded from the money totals."
+            "List-price savings computed from vendor usage, the repository price table and "
+            "the operator price file if one is loaded, not from invoices. Each turn's costs "
+            "are frozen at the price in force when the turn finished. Unpriced turns are "
+            "counted but excluded from the money totals."
         ),
         "totals": totals,
     }
 
 
-def _savings_totals(store: Store, prices: PriceTable, start: float) -> list[dict[str, Any]]:
-    rows: list[BilledTurn] = store.billed_turns_since(start)
+def _day_start(ts: float) -> float:
+    moment = datetime.fromtimestamp(ts, UTC)
+    return datetime(moment.year, moment.month, moment.day, tzinfo=UTC).timestamp()
+
+
+def _savings_totals(store: Store, since_day: str | None) -> list[dict[str, Any]]:
+    """Sum the savings ledger per provider and tier, over days and models."""
+    entries: list[LedgerEntry] = store.ledger_entries(since_day)
     groups: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in rows:
-        key = (row.provider, row.tier)
+    for entry in entries:
         group = groups.setdefault(
-            key,
+            (entry.provider, entry.tier),
             {
-                "jobs": set(),
+                "jobs": 0,
                 "turns": 0,
                 "unpriced_turns": 0,
                 "tokens": dict.fromkeys(
@@ -726,21 +777,17 @@ def _savings_totals(store: Store, prices: PriceTable, start: float) -> list[dict
                 "actual": Decimal(0),
             },
         )
-        group["jobs"].add(row.job_id)
-        group["turns"] += 1
-        u = row.usage
+        group["jobs"] += entry.jobs
+        group["turns"] += entry.turns
+        group["unpriced_turns"] += entry.unpriced_turns
         tokens = group["tokens"]
-        tokens["input"] += u.input_tokens
-        tokens["cached_input"] += u.cached_input_tokens
-        tokens["output"] += u.output_tokens
-        tokens["thinking"] += u.thinking_tokens
-        tokens["tool_use"] += u.tool_use_tokens
-        cost = prices.cost(row.provider, row.model, row.tier, u, row.finished_at)
-        if cost.standard_usd is None or cost.tier_usd is None:
-            group["unpriced_turns"] += 1
-            continue
-        group["standard"] += cost.standard_usd
-        group["actual"] += cost.tier_usd
+        tokens["input"] += entry.input_tokens
+        tokens["cached_input"] += entry.cached_input_tokens
+        tokens["output"] += entry.output_tokens
+        tokens["thinking"] += entry.thinking_tokens
+        tokens["tool_use"] += entry.tool_use_tokens
+        group["standard"] += entry.standard_usd
+        group["actual"] += entry.actual_usd
 
     totals = []
     for (provider_name, tier_name), group in sorted(groups.items()):
@@ -748,7 +795,7 @@ def _savings_totals(store: Store, prices: PriceTable, start: float) -> list[dict
             {
                 "provider": provider_name,
                 "tier": tier_name,
-                "jobs": len(group["jobs"]),
+                "jobs": group["jobs"],
                 "turns": group["turns"],
                 "unpriced_turns": group["unpriced_turns"],
                 "tokens": group["tokens"],

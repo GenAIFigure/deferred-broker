@@ -7,7 +7,15 @@ import binascii
 import os
 from collections.abc import Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 WHSEC_PREFIX = "whsec_"
 
@@ -32,6 +40,15 @@ class Settings(BaseModel):
     log_level: str = Field(default="INFO", alias="BROKER_LOG_LEVEL")
     max_output_tokens: int = Field(default=4096, ge=1, alias="BROKER_MAX_OUTPUT_TOKENS")
     max_body_bytes: int = Field(default=1024 * 1024, ge=1024, alias="BROKER_MAX_BODY_BYTES")
+    # Operator price file on top of the built-in prices.json; validated in create_app.
+    price_file: str | None = Field(default=None, alias="BROKER_PRICE_FILE")
+
+    @field_validator("price_file", mode="before")
+    @classmethod
+    def _price_file_empty_is_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     fake_enabled: bool = Field(default=True, alias="BROKER_FAKE_ENABLED")
     fake_speed: float = Field(default=60.0, gt=0, alias="BROKER_FAKE_SPEED")
@@ -50,11 +67,45 @@ class Settings(BaseModel):
     poll_window_fraction: float = Field(
         default=0.01, ge=0, le=1, alias="BROKER_POLL_WINDOW_FRACTION"
     )
-    poll_concurrency: int = Field(default=8, ge=1, alias="BROKER_POLL_CONCURRENCY")
+    # Bounded: the due-turn queries bind one SQL variable per turn in flight.
+    poll_concurrency: int = Field(default=8, ge=1, le=256, alias="BROKER_POLL_CONCURRENCY")
     poll_max_not_found: int = Field(default=5, ge=1, alias="BROKER_POLL_MAX_NOT_FOUND")
     # 200 failures at the 900 s cap (jittered to 450 to 900 s) is one to two days of polling.
     poll_max_fetch_failures: int = Field(default=200, ge=1, alias="BROKER_POLL_MAX_FETCH_FAILURES")
+    # Total time one vendor fetch may take; httpx timeouts apply per read only.
+    poll_fetch_timeout_seconds: float = Field(
+        default=90.0, gt=0, le=3600, allow_inf_nan=False, alias="BROKER_POLL_FETCH_TIMEOUT_SECONDS"
+    )
     overdue_grace_seconds: float = Field(default=1800.0, ge=0, alias="BROKER_OVERDUE_GRACE_SECONDS")
+
+    # Retention of finished jobs. Unset means off: nothing is ever purged.
+    retention_days: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, alias="BROKER_RETENTION_DAYS"
+    )
+    purge_interval_seconds: float = Field(
+        default=3600.0, ge=60, allow_inf_nan=False, alias="BROKER_PURGE_INTERVAL_SECONDS"
+    )
+    # One batch runs synchronously on the event loop, so its size bounds the stall.
+    purge_batch: int = Field(default=500, ge=1, le=2000, alias="BROKER_PURGE_BATCH")
+
+    @field_validator("retention_days", mode="before")
+    @classmethod
+    def _retention_empty_is_off(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _retention_outlasts_webhooks(self) -> Settings:
+        # A finished job's webhook must be able to finish its retries before the purge.
+        if self.retention_days is not None:
+            minimum = self.webhook_max_age_seconds / 86400 + 1
+            if self.retention_days < minimum:
+                raise ValueError(
+                    "BROKER_RETENTION_DAYS must be at least BROKER_WEBHOOK_MAX_AGE_SECONDS "
+                    f"in days plus one day ({minimum:g} days with the current setting)"
+                )
+        return self
 
     webhook_secret: SecretStr | None = Field(default=None, alias="BROKER_WEBHOOK_SECRET")
     webhook_include_output: bool = Field(default=False, alias="BROKER_WEBHOOK_INCLUDE_OUTPUT")

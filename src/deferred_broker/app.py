@@ -1,4 +1,5 @@
-"""FastAPI app factory. The lifespan starts the poller and the webhook dispatcher.
+"""FastAPI app factory. The lifespan starts the poller, the webhook dispatcher and,
+when retention is on, the purge task.
 
 Run with: ``uvicorn deferred_broker.app:create_app --factory --workers 1``. The
 broker must run as one process: SQLite and the per-job locks are process-local.
@@ -24,6 +25,7 @@ from deferred_broker.providers.base import Provider
 from deferred_broker.providers.fake import FakeProvider
 from deferred_broker.providers.google import AdcToken, GoogleProvider, StaticToken, TokenSource
 from deferred_broker.providers.openai import OpenAIProvider
+from deferred_broker.retention import Retention
 from deferred_broker.ssrf import Resolver, system_resolver, vetted_client
 from deferred_broker.store import Store
 from deferred_broker.webhooks import WebhookQueue
@@ -61,6 +63,10 @@ def create_app(
     register_secrets(settings.secret_values())
     if configure_logging:
         setup_logging(settings.log_level)
+    # Validated before the app exists: an invalid price file stops the startup with the
+    # problem in the message (PriceFileError), so the broker never runs on wrong prices.
+    prices = PriceTable.load(settings.price_file)
+    log.info("prices loaded", extra=prices.summary())
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -71,17 +77,22 @@ def create_app(
             )
         if settings.webhook_allow_http:
             log.warning("BROKER_WEBHOOK_ALLOW_HTTP=true: webhooks may be sent without TLS.")
-        store = Store(settings.db_path)
+        # Loaded before the store: the savings ledger prices each turn when it finishes.
+        app.state.prices = prices
+        store = Store(settings.db_path, prices=app.state.prices)
         active = providers if providers is not None else build_providers(settings)
         client = webhook_client or vetted_client(settings, resolver)
         webhooks = WebhookQueue(store, settings, client, clock=clock)
         poller = Poller(store, active, settings, webhooks, clock=clock)
+        # Jobs whose per-job lock is held or waited for (a continue or cancel in flight or
+        # queued) are skipped. is_held alone misses a waiter between a release and its turn.
+        retention = Retention(store, settings, clock=clock, skip=poller.locks.is_busy)
         app.state.settings = settings
         app.state.store = store
         app.state.providers = active
-        app.state.prices = PriceTable.load_default()
         app.state.poller = poller
         app.state.webhooks = webhooks
+        app.state.retention = retention
         app.state.resolver = resolver
         app.state.clock = clock
         # One process owns the database, so a job still in submitting lost its submit.
@@ -95,6 +106,8 @@ def create_app(
                 asyncio.create_task(poller.run(), name="poller"),
                 asyncio.create_task(webhooks.run(), name="webhooks"),
             ]
+            if retention.enabled:
+                tasks.append(asyncio.create_task(retention.run(), name="retention"))
         try:
             yield
         finally:
@@ -103,6 +116,9 @@ def create_app(
             for task in tasks:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            # Poller.run cancels its fetch tasks on exit; this also covers a run_once
+            # pass still in flight, before the providers and the store close.
+            await poller.aclose()
             for provider in active.values():
                 await provider.aclose()
             await client.aclose()
@@ -110,7 +126,7 @@ def create_app(
 
     app = FastAPI(
         title="deferred-broker",
-        version="1.1.0",
+        version="1.2.0",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,

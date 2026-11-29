@@ -81,7 +81,13 @@ _CATALOGUE: list[tuple[str, str, float, bool, frozenset[str] | None, str]] = [
 ]
 
 
+def tier_model_lists() -> dict[str, frozenset[str] | None]:
+    """Built-in model list per tier key such as ``openai/2h``; None accepts any model."""
+    return {f"{provider}/{name}": models for provider, name, _h, _f, models, _s in _CATALOGUE}
+
+
 def catalogue(prices: PriceTable) -> list[Tier]:
+    """The tiers, with models the operator price file adds to a tier's fixed list."""
     return [
         Tier(
             provider,
@@ -89,7 +95,7 @@ def catalogue(prices: PriceTable) -> list[Tier]:
             hours,
             prices.discount(provider, name),
             followups,
-            models,
+            None if models is None else models | prices.tier_additions(provider, name),
             src,
             CHECKED_ON,
         )
@@ -177,8 +183,24 @@ def choose(
     With an explicit tier, that tier is used if it exists for a candidate and
     fits the deadline when one is given. Otherwise every candidate tier whose
     planned hours fit before the deadline competes on estimated cost; ties go
-    to the shorter target.
+    to the shorter target. A candidate whose model the operator price file does
+    not allow for its provider (``allowed_models``) is skipped.
     """
+    allowed = {p: m for p, m in models.items() if prices.model_allowed(p, m)}
+    skipped = [f"{p}:{m}" for p, m in models.items() if p not in allowed]
+    if not allowed:
+        if len(models) == 1:
+            only_provider, only_model = next(iter(models.items()))
+            raise NoTierFits(
+                f"model {only_model!r} is not allowed for provider {only_provider} "
+                "(allowed_models in the operator price file)"
+            )
+        raise NoTierFits(
+            f"none of the models is allowed: {', '.join(skipped)} "
+            "(allowed_models in the operator price file)"
+        )
+    models = allowed
+
     available: list[tuple[Tier, str, Cost]] = []
     for tier in catalogue(prices):
         model = models.get(tier.provider)
@@ -224,4 +246,6 @@ def choose(
             if hours_left is not None
             else f"{tier.key} is the cheapest of {len(options)} option(s) ({priced})"
         )
+        if skipped:
+            reason += f"; not allowed by the operator price file: {', '.join(skipped)}"
     return Decision(tier.provider, model, tier, cost, planned, reason)

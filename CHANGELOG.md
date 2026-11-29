@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.2.0 (unreleased)
+
+Added
+
+- Operator price file, `BROKER_PRICE_FILE`: a JSON file that adds or overrides model prices (all dated periods of a listed model are replaced), adds models to the `2h`, `8h` and `deferred` model lists (`tier_models`), and limits the models each provider accepts at `POST /jobs` (`allowed_models`). Validated strictly at startup together with the built-in `prices.json`; an invalid file stops the broker and the error names the place and the rule, never a price value. Operator entries for a model must cover every period its built-in entries covered. Tier discounts stay in `prices.json`. Example in `examples/prices.operator.example.json`.
+- Retention, off by default: `BROKER_RETENTION_DAYS`, `BROKER_PURGE_INTERVAL_SECONDS` (3600) and `BROKER_PURGE_BATCH` (500, at most 2000). A background purge deletes finished jobs past retention with their turns and webhook records, oldest first within each final state, one transaction per batch, using the `(state, updated_at)` index without a sort. Jobs that are not finished, jobs with a pending delivery, a follow-up in flight or a continue or cancel running, are never purged. The minimum retention is the webhook maximum age plus one day.
+- Savings ledger: one row per UTC day, provider, tier and model, written in the same transaction as the turn update that makes a turn billed. Existing billed turns are added on the first start (schema version 4).
+- `GET /health` reports poller progress without a token: `last_scan_age_seconds`, `in_flight`, `due`, `overdue`, `oldest_overdue_seconds` and `webhook_queue`. Counts and ages only, from a snapshot at most 5 seconds old.
+- `BROKER_POLL_FETCH_TIMEOUT_SECONDS` (default 90, at most 3600): the total limit of one vendor fetch, formerly fixed.
+- `/savings` shows `counted_from` and `operator_price_version`.
+
+Changed
+
+- The poller schedules each turn on its own: one fetch task per due turn, oldest due first, up to `BROKER_POLL_CONCURRENCY` at once, without waiting for running fetches. One slow vendor answer no longer delays other jobs. The per-job lock, the backoff clamp, the fetch failure limits and the startup repair are unchanged; shutdown cancels and awaits fetches in flight.
+- `/savings` is computed from the ledger. Costs are frozen at the price in force when each turn finished, and `since` counts whole UTC days (the day that contains `since` and later). A job counts in `jobs` on the day of its first billed turn.
+- `GET /health` returns `503` also when a count query fails or the poll dispatcher has not completed a scan for longer than max(60 s, 10 x `BROKER_POLL_SCAN_SECONDS`).
+- SQLite runs with `secure_delete` on, and a purge that deleted jobs checkpoints and truncates the write-ahead log, so deleted rows are overwritten in the database file and do not remain in the `-wal` file.
+- `BROKER_POLL_CONCURRENCY` is bounded to 256.
+- `/continue` on a job that a purge removed gives `404` instead of `500`.
+
 ## 1.1.0 (unreleased)
 
 Added

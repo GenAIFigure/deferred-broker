@@ -1,0 +1,48 @@
+{
+  "version": "example-2026-11-29",
+  "models": [
+    {
+      "provider": "openai",
+      "model": "gpt-6.3-example",
+      "input_usd_per_mtok": "3.00",
+      "cached_input_usd_per_mtok": "0.15",
+      "cache_write_30m_usd_per_mtok": "3.75",
+      "cache_write_12h_usd_per_mtok": null,
+      "output_usd_per_mtok": "15.00",
+      "effective_from": null,
+      "effective_until": "2027-01-01T00:00:00Z",
+      "source_url": "https://developers.openai.com/api/docs/pricing",
+      "checked_on": "2026-11-29"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.3-example",
+      "input_usd_per_mtok": "2.50",
+      "cached_input_usd_per_mtok": "0.125",
+      "cache_write_30m_usd_per_mtok": "3.125",
+      "cache_write_12h_usd_per_mtok": null,
+      "output_usd_per_mtok": "12.50",
+      "effective_from": "2027-01-01T00:00:00Z",
+      "effective_until": null,
+      "source_url": "https://developers.openai.com/api/docs/pricing",
+      "checked_on": "2026-11-29"
+    },
+    {
+      "provider": "google",
+      "model": "gemini-3.5-flash",
+      "input_usd_per_mtok": "1.20",
+      "cached_input_usd_per_mtok": "0.12",
+      "output_usd_per_mtok": "7.20",
+      "effective_from": null,
+      "effective_until": null,
+      "source_url": "contract EX-2026-001, price schedule B",
+      "checked_on": "2026-11-29"
+    }
+  ],
+  "tier_models": {
+    "openai/2h": ["gpt-6.3-example"]
+  },
+  "allowed_models": {
+    "openai": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-example"]
+  }
+}
