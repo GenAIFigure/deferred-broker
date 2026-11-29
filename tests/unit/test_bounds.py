@@ -1,4 +1,4 @@
-"""Response-side bounds (finding F19): the job list reads summary columns only, job
+"""Response-side bounds: the job list reads summary columns only, job
 detail reads a bounded slice of the history, vendor answers are read up to a byte limit,
 tool declarations are bounded in nesting and size, and the inbound webhook id table has
 a row cap."""

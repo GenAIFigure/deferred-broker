@@ -2,13 +2,14 @@
 GOOGLE_ACCESS_TOKEN are set. Deferred turns target 24 h; set BROKER_LIVE_TIMEOUT_SECONDS
 to bound the wait (default 90000 s). Prints usage and the computed savings.
 
-Passes only when the turn completed with the requested answer on the Deferred tier
-(service_tier "deferred"), with usage the price table can price. The output cap
-leaves room for thinking tokens.
+Passes only when the turn completed with exactly the answer "ok" (see
+normalised_answer) on the Deferred tier (service_tier "deferred"), with usage the
+price table can price. The output cap leaves room for thinking tokens.
 """
 
 import asyncio
 import os
+import string
 import time
 
 import pytest
@@ -27,6 +28,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 MODEL = "gemini-3.1-flash-lite"
+
+
+def normalised_answer(text: str) -> str:
+    """The answer stripped, lower case and without trailing punctuation: "Ok." is "ok"."""
+    return text.strip().lower().rstrip(string.punctuation)
 
 
 async def test_deferred_round_trip():
@@ -59,7 +65,8 @@ async def test_deferred_round_trip():
             f"error={status.error}"
         )
         assert status.state is JobState.COMPLETED, status.error
-        assert status.output_text is not None and "ok" in status.output_text.lower()
+        assert status.output_text is not None
+        assert normalised_answer(status.output_text) == "ok", status.output_text
         assert status.vendor_tier == "deferred"
         assert status.usage is not None and status.usage.output_tokens > 0
         cost = PriceTable.load_default().cost(

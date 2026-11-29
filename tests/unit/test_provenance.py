@@ -1,4 +1,4 @@
-"""F16: vendor tier and usage provenance decide what the savings ledger confirms."""
+"""Vendor tier and usage provenance decide what the savings ledger confirms."""
 
 from __future__ import annotations
 

@@ -20,9 +20,10 @@ from deferred_broker.pricing import (
     CONFIRMED,
     LEGACY,
     UNBILLED,
+    USAGE_UNCOUNTED,
     Cost,
     PriceTable,
-    billing_class,
+    charge,
 )
 from deferred_broker.providers.base import ToolCall, Usage
 from deferred_broker.states import (
@@ -33,12 +34,7 @@ from deferred_broker.states import (
     can_transition,
     transition,
 )
-from deferred_broker.tool_policy import (
-    TOOLS_MAX_DEPTH,
-    credential_paths,
-    nesting_depth,
-    redact_tool_credentials,
-)
+from deferred_broker.tool_policy import credential_paths, redact_tool_credentials
 
 MIGRATIONS: list[str] = [
     # Version 1
@@ -192,6 +188,32 @@ MIGRATIONS: list[str] = [
     ALTER TABLE jobs ADD COLUMN tools_redacted INTEGER;
     UPDATE jobs SET tools_redacted = 0 WHERE tools IS NULL
     """,
+    # Version 8: an inbound poll request that no fetch has answered yet, kept with its
+    # turn. Before, it lived in process memory only: a cancel that ended after the event
+    # pushed the poll back, and a restart before the next scan lost the request while the
+    # event's webhook-id stayed on record, so the vendor's retry was a duplicate. NULL
+    # means no request is open. No statement may contain a semicolon: migrate() splits.
+    """
+    ALTER TABLE turns ADD COLUMN poll_requested_at REAL;
+    CREATE INDEX turns_poll_requested ON turns (poll_requested_at)
+        WHERE poll_requested_at IS NOT NULL
+    """,
+    # Version 9: the webhook registration each job was submitted under, as its URL
+    # prefix in BROKER_WEBHOOK_ENDPOINTS, so signing never moves to another
+    # registration when the operator removes or adds one. NULL for a job stored before
+    # this version: WebhookQueue binds those at startup (Store.bind_webhook_endpoints).
+    # Tool declarations checked by an earlier 1.3 build are checked again, now also for
+    # credentials in URL paths: 0 becomes NULL (unchecked) and 1 becomes 2 (redacted,
+    # check again), so the sweep keeps such a job redacted. The ledger also counts the
+    # unconfirmed turns whose amount is unknown (no token counts, or no price), so the
+    # unconfirmed money can be read as a sum of known amounts. No statement may contain
+    # a semicolon: migrate() splits.
+    """
+    ALTER TABLE jobs ADD COLUMN webhook_endpoint TEXT;
+    UPDATE jobs SET tools_redacted = NULL WHERE tools_redacted = 0 AND tools IS NOT NULL;
+    UPDATE jobs SET tools_redacted = 2 WHERE tools_redacted = 1 AND tools IS NOT NULL;
+    ALTER TABLE savings_ledger ADD COLUMN unknown_amount_turns INTEGER NOT NULL DEFAULT 0
+    """,
 ]
 
 # Rows the startup sweep of stored tool declarations reads per transaction.
@@ -250,6 +272,9 @@ class Job:
     # True when the version 7 sweep removed credentials from tools stored before 1.3.
     # Such tools are not what the caller declared, so they are never sent again.
     tools_redacted: bool = False
+    # The BROKER_WEBHOOK_ENDPOINTS prefix the webhook_url matched at submit. Deliveries
+    # are signed with that registration's current keys, or not sent once it is gone.
+    webhook_endpoint: str | None = None
 
 
 @dataclass
@@ -407,6 +432,9 @@ class LedgerEntry:
     unbilled_turns: int = 0
     unconfirmed_standard_usd: Decimal = Decimal(0)
     unconfirmed_actual_usd: Decimal = Decimal(0)
+    # Of unconfirmed_turns, those whose amount is unknown (no token counts, or no price;
+    # from version 9). The unconfirmed money above sums the known amounts only.
+    unknown_amount_turns: int = 0
 
 
 def utc_day(ts: float) -> str:
@@ -463,6 +491,7 @@ def _job(row: sqlite3.Row) -> Job:
         tools=json.loads(row["tools"]) if row["tools"] else None,
         vendor_options=json.loads(row["vendor_options"]) if row["vendor_options"] else None,
         tools_redacted=bool(row["tools_redacted"]),
+        webhook_endpoint=row["webhook_endpoint"],
     )
 
 
@@ -544,7 +573,8 @@ class Store:
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
         self.migrate()
-        # Backfills turns billed before the ledger existed (v1.1 databases); idempotent.
+        # Backfills turns billed before the ledger existed (v1.1 databases) and marks
+        # turns finished before 1.3 without usage as ledgered, uncounted; idempotent.
         self.ledger_unledgered()
         # Removes credentials from tool declarations stored before 1.3; idempotent.
         self.redact_stored_tools()
@@ -623,13 +653,13 @@ class Store:
                     deadline, worst_case_finish, turns_expected, max_output_tokens,
                     instructions, webhook_url, metadata, decision_reason, estimate,
                     continuation_id, last_error, idempotency_key, tools, vendor_options,
-                    tools_redacted)
+                    tools_redacted, webhook_endpoint)
                 VALUES (
                     :id, :provider, :model, :tier, :state, :created_at, :updated_at,
                     :deadline, :worst_case_finish, :turns_expected, :max_output_tokens,
                     :instructions, :webhook_url, :metadata, :decision_reason, :estimate,
                     :continuation_id, :last_error, :idempotency_key, :tools, :vendor_options,
-                    :tools_redacted)""",
+                    :tools_redacted, :webhook_endpoint)""",
                 {
                     **asdict(job),
                     "state": job.state.value,
@@ -641,6 +671,34 @@ class Store:
                     "tools_redacted": int(job.tools_redacted),
                 },
             )
+
+    def bind_webhook_endpoints(
+        self, resolve: Callable[[str], str | None], job_id: str | None = None
+    ) -> int:
+        """Record the registration of jobs stored before version 9; returns how many.
+
+        ``resolve`` maps a webhook_url to the prefix of the registration that covers it
+        now, or None. Only rows with a webhook_url and no recorded registration are
+        read, all of them or only ``job_id``. A URL that no registration covers stays
+        unbound: its deliveries are not sent, as for any unregistered URL, and it is
+        bound once the operator registers it. Restart-idempotent; one transaction.
+        """
+        bound = 0
+        with self.transaction():
+            rows = self._conn.execute(
+                """SELECT id, webhook_url FROM jobs
+                   WHERE webhook_url IS NOT NULL AND webhook_endpoint IS NULL
+                   AND (? IS NULL OR id = ?)""",
+                (job_id, job_id),
+            ).fetchall()
+            for row in rows:
+                prefix = resolve(row["webhook_url"])
+                if prefix is not None:
+                    self._conn.execute(
+                        "UPDATE jobs SET webhook_endpoint = ? WHERE id = ?", (prefix, row["id"])
+                    )
+                    bound += 1
+        return bound
 
     def get_job(self, job_id: str) -> Job | None:
         with self._lock:
@@ -745,6 +803,7 @@ class Store:
         same transaction, so the caller can queue the ``job.failed`` webhook with it: a
         stop leaves the failed job and its event both or neither, and a later start finds
         no job in ``submitting`` and queues nothing again.
+        Each failed turn is added to the savings ledger in the same transaction.
         Returns the number of jobs touched.
         """
         submitting, failed = JobState.SUBMITTING.value, JobState.FAILED.value
@@ -773,11 +832,25 @@ class Store:
                 (now, followup_error, submitting, submitting, before),
             )
             jobs += cur.rowcount
+            stale_turns = [
+                int(r["id"])
+                for r in self._conn.execute(
+                    "SELECT id FROM turns WHERE state = ? AND submitted_at < ? ORDER BY id",
+                    (submitting, before),
+                ).fetchall()
+            ]
+            # The create's outcome is unknown: the vendor may have started and billed
+            # the turn, so its token counts are unknown (an unconfirmed turn without
+            # money), as for a create interrupted while the process runs.
             self._conn.execute(
-                """UPDATE turns SET state = ?, error = ?, finished_at = ?, updated_at = ?
+                """UPDATE turns SET state = ?, error = ?, finished_at = ?, updated_at = ?,
+                       usage_basis = COALESCE(usage_basis, ?)
                    WHERE state = ? AND submitted_at < ?""",
-                (failed, error, now, now, submitting, before),
+                (failed, error, now, now, USAGE_UNCOUNTED, submitting, before),
             )
+            # Ledgered with the failure, so /savings counts the turn from this start.
+            for turn_id in stale_turns:
+                self._ledger_turn(turn_id)
             if on_job_failed is not None:
                 for job_id in failing:
                     job = self.get_job(job_id)
@@ -1004,6 +1077,15 @@ class Store:
                 f"UPDATE turns SET {assignments} WHERE id = :turn_id",  # noqa: S608
                 {**values, "turn_id": turn_id},
             )
+            if fields.get("finished_at") is not None:
+                # A turn this version ends without usage and without the adapter's
+                # statement has unknown token counts. A NULL basis on a finished turn
+                # then always means a turn finished before 1.3 (see _ledger_turn).
+                self._conn.execute(
+                    """UPDATE turns SET usage_basis = ? WHERE id = ?
+                       AND usage IS NULL AND usage_basis IS NULL""",
+                    (USAGE_UNCOUNTED, turn_id),
+                )
             if "usage" in fields or "finished_at" in fields:
                 self._ledger_turn(turn_id)
 
@@ -1070,6 +1152,15 @@ class Store:
         LEGACY for turns from before 1.3) adds to jobs, turns, tokens and money. An
         unconfirmed turn adds to ``unconfirmed_turns`` and its money to the separate
         unconfirmed columns; a turn the vendor does not bill adds to ``unbilled_turns``.
+        Class and cost come from ``pricing.charge``, which the job and turn views use
+        too. Every finished turn is ledgered exactly once, whatever the provider and
+        whichever path ended it: a turn without usage adds to ``unbilled_turns`` when
+        its ``usage_basis`` says the vendor does not bill it, otherwise to
+        ``unconfirmed_turns`` and ``unknown_amount_turns`` without money (counted,
+        amount unknown). The exception is a turn finished before 1.3 without usage
+        (LEGACY: ``usage_basis`` NULL, which this version never leaves on a finished
+        turn): 1.2 left it out of the ledger, so it is marked ledgered without being
+        counted, and False is returned for it.
         """
         row = self._conn.execute(
             """SELECT t.job_id, t.usage, t.finished_at, t.ledgered, t.usage_basis,
@@ -1077,18 +1168,25 @@ class Store:
                FROM turns t JOIN jobs j ON j.id = t.job_id WHERE t.id = ?""",
             (turn_id,),
         ).fetchone()
-        if row is None or row["ledgered"] or row["usage"] is None or row["finished_at"] is None:
+        if row is None or row["ledgered"] or row["finished_at"] is None:
             return False
-        usage = Usage(**json.loads(row["usage"]))
+        usage = Usage(**json.loads(row["usage"])) if row["usage"] is not None else None
         provider, model, tier = row["provider"], row["model"], row["tier"]
-        counted = billing_class(
+        charged = charge(
+            self._prices,
             provider,
+            model,
             tier,
+            usage,
             row["usage_basis"],
             row["vendor_tier"],
-            discounted=self._prices.discounted(provider, tier),
+            row["finished_at"],
         )
-        cost = self._prices.cost(provider, model, tier, usage, row["finished_at"])
+        counted, cost = charged.billing, charged.cost
+        if counted == LEGACY and usage is None:
+            # As 1.2 counted it: not at all.
+            self._conn.execute("UPDATE turns SET ledgered = 1 WHERE id = ?", (turn_id,))
+            return False
         priced = cost.standard_usd is not None and cost.tier_usd is not None
         key = (utc_day(row["finished_at"]), provider, tier, model)
         where = "day = ? AND provider = ? AND tier = ? AND model = ?"
@@ -1096,7 +1194,8 @@ class Store:
             "INSERT OR IGNORE INTO savings_ledger (day, provider, tier, model) VALUES (?, ?, ?, ?)",
             key,
         )
-        if counted not in (CONFIRMED, LEGACY):
+        # charge() never confirms a turn without usage; the test also narrows the type.
+        if counted not in (CONFIRMED, LEGACY) or usage is None:
             self._ledger_unconfirmed(counted, cost, key, where)
             self._conn.execute("UPDATE turns SET ledgered = 1 WHERE id = ?", (turn_id,))
             return True
@@ -1139,7 +1238,11 @@ class Store:
     def _ledger_unconfirmed(
         self, counted: str, cost: Cost, key: tuple[str, str, str, str], where: str
     ) -> None:
-        """Count an unconfirmed or unbilled turn in its bucket, outside the totals."""
+        """Count an unconfirmed or unbilled turn in its bucket, outside the totals.
+
+        An unconfirmed turn without a known amount (no token counts, or no price) adds
+        to ``unknown_amount_turns`` and nothing to the money.
+        """
         if counted == UNBILLED:
             self._conn.execute(
                 f"UPDATE savings_ledger SET unbilled_turns = unbilled_turns + 1 WHERE {where}",  # noqa: S608
@@ -1153,24 +1256,32 @@ class Store:
         ).fetchone()
         standard = Decimal(bucket["unconfirmed_standard_usd"])
         actual = Decimal(bucket["unconfirmed_actual_usd"])
+        known = False
         if cost.standard_usd is not None and cost.tier_usd is not None:
+            known = True
             standard += cost.standard_usd
             actual += cost.tier_usd
         self._conn.execute(
             f"""UPDATE savings_ledger SET unconfirmed_turns = unconfirmed_turns + 1,
+                unknown_amount_turns = unknown_amount_turns + ?,
                 unconfirmed_standard_usd = ?, unconfirmed_actual_usd = ? WHERE {where}""",  # noqa: S608
-            (format(standard, "f"), format(actual, "f"), *key),
+            (0 if known else 1, format(standard, "f"), format(actual, "f"), *key),
         )
 
     def ledger_unledgered(self) -> int:
-        """Ledger every billed turn that is not in the ledger yet; returns the count.
+        """Ledger every finished turn that is not in the ledger yet; returns the count.
 
-        Idempotent. Run at startup, it backfills turns from before the ledger (v1.1).
-        Turns are taken in ``finished_at`` order, so a job counts on its first day.
+        Idempotent. Run at startup, before the startup recovery, it backfills turns
+        billed before the ledger existed (v1.1). Turns finished before 1.3 without
+        usage are marked ledgered without being counted, as 1.2 left them out. Turns
+        the startup recovery ends (``fail_stale_submitting``) are ledgered in that
+        recovery's own transaction, and a purge ledgers what it deletes, so neither
+        waits for a later start. Turns are taken in ``finished_at`` order, so a job
+        counts on its first day.
         """
         with self.transaction():
             rows = self._conn.execute(
-                """SELECT id FROM turns WHERE ledgered = 0 AND usage IS NOT NULL
+                """SELECT id FROM turns WHERE ledgered = 0
                    AND finished_at IS NOT NULL ORDER BY finished_at, id"""
             ).fetchall()
             return sum(1 for r in rows if self._ledger_turn(int(r["id"])))
@@ -1266,8 +1377,7 @@ class Store:
             for (job_id,) in ids:
                 for turn in self._conn.execute(
                     """SELECT id FROM turns WHERE job_id = ? AND ledgered = 0
-                       AND usage IS NOT NULL AND finished_at IS NOT NULL
-                       ORDER BY finished_at, id""",
+                       AND finished_at IS NOT NULL ORDER BY finished_at, id""",
                     (job_id,),
                 ).fetchall():
                     self._ledger_turn(int(turn["id"]))
@@ -1288,35 +1398,48 @@ class Store:
     def redact_stored_tools(self) -> int:
         """Rewrite tool declarations stored before 1.3 without credentials.
 
-        Reads only rows that migration 7 left unchecked (``tools_redacted`` NULL), in
-        batches; each batch commits its rewrites, its marks and a pending checkpoint
-        together, so a stop part way leaves the rest for the next start. A row whose
-        declarations hold credentials (``tool_policy.credential_paths``) gets
-        ``redact_tool_credentials`` applied and ``tools_redacted`` 1. A row nested deeper
-        than the submit limit (1.2 had none; such a row could not be shown in job detail
-        or copied for redaction) loses its declarations, also with 1. Any other row is
-        left as it is with 0. secure_delete zeroes the old values in the pages, and the
-        checkpoint at the end copies those pages over the main file and empties the log,
-        as after a purge. Returns the number of rows rewritten.
+        Reads only rows that migrations 7 and 9 left unchecked (``tools_redacted`` NULL,
+        or 2 for a row an earlier 1.3 build already redacted), in batches; each batch
+        commits its rewrites, its marks and a pending checkpoint together, so a stop
+        part way leaves the rest for the next start. A row whose declarations hold
+        credentials by the precise rules (``tool_policy.credential_paths`` with
+        ``opaque=False``: credential names, userinfo, credential-named parameters, known
+        formats, JWTs, ``Bearer`` values; never the opaque URL heuristic, whose false
+        positive would rewrite a declaration for good) gets ``redact_tool_credentials``
+        applied and ``tools_redacted`` 1: only the credential fields and URL parts are
+        removed, every other declaration and field stays as stored. Any other row is
+        left as it is, with 0, or 1 when it was redacted before. The walk and the copy
+        are iterative, so any depth 1.2 could store is handled; the submit depth limit
+        applies to new submissions only. secure_delete zeroes the old values in the
+        pages, and the checkpoint at the end copies those pages over the main file and
+        empties the log, as after a purge. Returns the number of rows rewritten.
         """
         changed = 0
         last = ""
         while True:
             with self.transaction():
                 rows = self._conn.execute(
-                    """SELECT id, tools FROM jobs WHERE tools_redacted IS NULL AND id > ?
+                    """SELECT id, tools, tools_redacted FROM jobs
+                       WHERE (tools_redacted IS NULL OR tools_redacted = 2) AND id > ?
                        ORDER BY id LIMIT ?""",
                     (last, REDACT_BATCH),
                 ).fetchall()
                 rewritten = 0
                 for row in rows:
                     last = row["id"]
-                    tools = json.loads(row["tools"]) if row["tools"] else None
-                    if any(nesting_depth(tool) > TOOLS_MAX_DEPTH for tool in tools or []):
+                    try:
+                        tools = json.loads(row["tools"]) if row["tools"] else None
+                    except RecursionError:
+                        # Deeper than this interpreter's JSON parser reaches (about
+                        # 10,000 levels). 1.2 parsed the same text at submit, so only
+                        # another Python build gets here; unreadable means unchecked,
+                        # so the declarations are dropped (fail closed).
                         found, clean = True, None
                     else:
-                        found = bool(credential_paths(tools))
-                        clean = redact_tool_credentials(tools) if found else tools
+                        # Precise rules only: the opaque URL rule can be wrong, and
+                        # this rewrite is permanent and blocks continuation.
+                        found = bool(credential_paths(tools, opaque=False))
+                        clean = redact_tool_credentials(tools, opaque=False) if found else tools
                     if found:
                         self._conn.execute(
                             "UPDATE jobs SET tools = ?, tools_redacted = 1 WHERE id = ?",
@@ -1324,8 +1447,11 @@ class Store:
                         )
                         rewritten += 1
                     else:
+                        # A row redacted before stays redacted: its declarations are
+                        # not what the caller sent.
                         self._conn.execute(
-                            "UPDATE jobs SET tools_redacted = 0 WHERE id = ?", (row["id"],)
+                            "UPDATE jobs SET tools_redacted = ? WHERE id = ?",
+                            (1 if row["tools_redacted"] == 2 else 0, row["id"]),
                         )
                 if rewritten:
                     self._conn.execute(
@@ -1408,6 +1534,65 @@ class Store:
                 (INBOUND_IDS_MAX,),
             )
             return True
+
+    # Poll requests (inbound events)
+
+    def request_poll(self, turn_id: int, now: float) -> None:
+        """Store a request to fetch this turn now: the next poll is ``now``.
+
+        ``poll_requested_at`` keeps the earliest request that no fetch has answered yet.
+        ``schedule_poll`` never sets the next poll later than it, and
+        ``open_poll_requests`` finds it again after any other write that did, a restart
+        included. A fetch that started after the request clears it (``clear_poll_request``).
+        """
+        with self._lock:
+            self._conn.execute(
+                """UPDATE turns SET next_poll_at = ?,
+                       poll_requested_at = COALESCE(poll_requested_at, ?)
+                   WHERE id = ?""",
+                (now, now, turn_id),
+            )
+
+    def schedule_poll(self, turn_id: int, when: float, attempts: int) -> None:
+        """Set the next poll and the backoff count, never later than an open poll request."""
+        with self._lock:
+            self._conn.execute(
+                """UPDATE turns SET poll_attempts = :attempts,
+                       next_poll_at = CASE
+                           WHEN poll_requested_at IS NOT NULL AND poll_requested_at < :when
+                           THEN poll_requested_at ELSE :when END
+                   WHERE id = :id""",
+                {"attempts": attempts, "when": when, "id": turn_id},
+            )
+
+    def clear_poll_request(self, turn_id: int) -> None:
+        """Close the turn's poll request: a fetch that started after it was recorded, or the
+        turn cannot be fetched (no provider), so keeping it would only repeat the attempt."""
+        with self._lock:
+            self._conn.execute(
+                """UPDATE turns SET poll_requested_at = NULL
+                   WHERE id = ? AND poll_requested_at IS NOT NULL""",
+                (turn_id,),
+            )
+
+    def open_poll_requests(self) -> list[tuple[int, str, bool]]:
+        """Turns with an open poll request whose next poll is later than the request, or
+        that are done: ``(turn id, job id, done)``. The poller runs it on every scan, so it
+        reads the partial index only and costs one index probe while no request is open.
+        Ordered by the indexed column: ordered by id, the planner scans the whole table
+        when the database has no statistics (no ANALYZE), which is the normal case."""
+        active = [s.value for s in ACTIVE]
+        marks = ",".join("?" for _ in active)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT id, job_id, state IN ({marks}) AS active FROM turns
+                    WHERE poll_requested_at IS NOT NULL
+                    AND (state NOT IN ({marks}) OR next_poll_at IS NULL
+                         OR next_poll_at > poll_requested_at)
+                    ORDER BY poll_requested_at, id""",  # noqa: S608
+                (*active, *active),
+            ).fetchall()
+        return [(int(r["id"]), str(r["job_id"]), not r["active"]) for r in rows]
 
     # Deliveries
 

@@ -24,6 +24,14 @@ USAGE_FINAL = "final"  # a terminal vendor response that the vendor bills
 USAGE_INTERIM = "interim"  # a nonterminal response; the turn ended without a final one
 USAGE_UNBILLED = "unbilled"  # the vendor documents the outcome as not billed
 USAGE_PARTIAL = "partial"  # some billed work before a failure; the billed amount is unknown
+# A terminal outcome with usage whose billing the vendor does not document (OpenAI
+# failed or cancelled responses, checked 2026-11-29).
+USAGE_UNDOCUMENTED = "undocumented"
+# No complete token counts: a terminal response without a usage object or without the
+# input or output count, or a turn that ended without any vendor usage (a create whose
+# outcome is unknown, polling given up). The counts are unknown, never zero, so the
+# turn has no usage and no price, and it counts as an unconfirmed turn without money.
+USAGE_UNCOUNTED = "uncounted"
 
 # How the savings ledger counts a finished turn with usage.
 CONFIRMED = "confirmed"
@@ -36,9 +44,9 @@ LEGACY = "legacy"  # recorded before 1.3, without provenance; counted as 1.2 cou
 # require Standard, and the response names the tier actually used, which "may be
 # different" (Responses create reference, checked 2026-11-29). Google: Deferred
 # responses carry service_tier "deferred" (Deferred tier page samples, checked
-# 2026-11-29). Unverified: what a Google Standard response names. Tiers without a
-# discount (OpenAI soonest, Google standard, fake soonest and standard) are not checked
-# against this table at all; see billing_class. Fake: the fake names its own tier.
+# 2026-11-29). Unverified: what a Google Standard response names, so google/standard
+# has no entry and only a response without a vendor tier confirms it. Fake: the fake
+# names its own tier.
 EXPECTED_VENDOR_TIER: dict[tuple[str, str], str] = {
     ("openai", "soonest"): "default",
     ("openai", "2h"): "default",
@@ -46,6 +54,12 @@ EXPECTED_VENDOR_TIER: dict[tuple[str, str], str] = {
     ("google", "deferred"): "deferred",
     **{("fake", t): t for t in ("soonest", "2h", "8h", "standard", "deferred")},
 }
+# Shown as the cost note of a turn the vendor documents as not billed.
+NOT_BILLED = "not billed: the vendor documents this outcome as not billed"
+# Shown as the cost note of a finished turn whose token counts are unknown.
+COUNT_UNKNOWN = "token count unknown"
+# Shown as the cost note of a turn finished before 1.3 without token counts.
+LEGACY_NOT_COUNTED = "not counted: finished before version 1.3 without token counts, as 1.2 left it"
 
 
 def billing_class(
@@ -56,17 +70,19 @@ def billing_class(
     *,
     discounted: bool = True,
 ) -> str:
-    """CONFIRMED, UNCONFIRMED, UNBILLED or LEGACY for a finished turn with usage.
+    """CONFIRMED, UNCONFIRMED, UNBILLED or LEGACY for a finished turn.
 
-    Confirmed needs usage from a terminal vendor response and, on a discounted tier, a
-    vendor tier equal to the one the broker tier is priced at. A different or missing
-    vendor tier is not repriced at some other tier: the table has no rates for it, so
-    the turn is unconfirmed.
+    Confirmed needs usage from a terminal vendor response whose billing the vendor
+    documents (``USAGE_FINAL``) and a served tier that matches the priced one. A
+    vendor tier that the response names and that differs from the expected one is
+    unconfirmed on every tier, undiscounted ones included: a Standard request served
+    at a cheaper tier may cost less than its Standard price. Such a turn is not
+    repriced at the tier the vendor names; the table has no rates for most of them.
 
-    ``discounted`` is False for a tier whose cost equals the Standard cost
-    (``PriceTable.discounted``). Its savings are zero whatever tier the vendor names,
-    so the vendor tier is not checked and final usage is confirmed: its jobs, turns
-    and tokens stay in the totals although no vendor tier value is documented for it.
+    The vendor tier may be absent only on a tier whose cost equals the Standard cost
+    (``discounted`` False, see ``PriceTable.discounted``): no vendor tier value is
+    documented for Google Standard, and the turn's jobs, turns and tokens stay in the
+    totals. On a discounted tier an absent vendor tier is unconfirmed.
     """
     if usage_basis is None:
         return LEGACY
@@ -74,10 +90,9 @@ def billing_class(
         return UNBILLED
     if usage_basis != USAGE_FINAL:
         return UNCONFIRMED
-    if not discounted:
-        return CONFIRMED
-    expected = EXPECTED_VENDOR_TIER.get((provider, tier))
-    if expected is None or vendor_tier != expected:
+    if vendor_tier is None:
+        return UNCONFIRMED if discounted else CONFIRMED
+    if vendor_tier != EXPECTED_VENDOR_TIER.get((provider, tier)):
         return UNCONFIRMED
     return CONFIRMED
 
@@ -151,6 +166,19 @@ class Cost:
             "savings_pct": pct(self.savings_pct),
             "note": self.note,
         }
+
+
+@dataclass(frozen=True)
+class Charge:
+    """How a finished turn counts (``billing_class``) and the cost that goes with it.
+
+    The savings ledger freezes this cost and the job and turn views show it, so both
+    always agree. An unbilled turn costs zero at both prices, so its savings are zero.
+    A turn without known token counts has no cost: unpriced, never priced at zero.
+    """
+
+    billing: str
+    cost: Cost
 
 
 def _override[T](rate: Decimal | None, base: T) -> Decimal | T:
@@ -317,3 +345,32 @@ class PriceTable:
             else:
                 tiered += line
         return Cost(standard, tiered)
+
+
+def charge(
+    prices: PriceTable,
+    provider: str,
+    model: str,
+    tier: str,
+    usage: Usage | None,
+    usage_basis: str | None,
+    vendor_tier: str | None,
+    at: float,
+) -> Charge:
+    """The billing class and cost of a finished turn, for the ledger and the views."""
+    billing = billing_class(
+        provider,
+        tier,
+        usage_basis,
+        vendor_tier,
+        discounted=prices.discounted(provider, tier),
+    )
+    if billing == UNBILLED:
+        return Charge(UNBILLED, Cost(Decimal(0), Decimal(0), NOT_BILLED))
+    if billing == LEGACY and usage is None:
+        # 1.2 left such a turn out of the savings ledger; the ledger still does.
+        return Charge(LEGACY, Cost(None, None, LEGACY_NOT_COUNTED))
+    if usage is None:
+        # Billed or possibly billed, with unknown token counts: never confirmed.
+        return Charge(UNCONFIRMED, Cost(None, None, COUNT_UNKNOWN))
+    return Charge(billing, prices.cost(provider, model, tier, usage, at))

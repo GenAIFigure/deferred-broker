@@ -1,5 +1,5 @@
-"""Edge fixes through the app: tool credentials (F1), early method and body limits and
-bounded submit DNS (F7), Host header (F8)."""
+"""Edge checks through the app: tool credentials, early method and body limits, bounded
+submit DNS, and the Host header."""
 
 import asyncio
 import base64
@@ -23,7 +23,7 @@ def fake(clock):
     return {"fake": FakeProvider(speed=1, clock=clock)}
 
 
-# F1
+# Tool credentials
 
 
 async def test_credential_tool_is_refused_before_anything_is_stored(make_settings, clock):
@@ -115,7 +115,7 @@ async def test_job_detail_redacts_rows_stored_by_older_versions(make_settings, c
         assert app.state.store.get_job("job_v12").tools == stored_tools
 
 
-# F7: methods on public paths, body read time
+# Methods on public paths, body read time
 
 
 def guard_app(**env):
@@ -202,7 +202,7 @@ async def test_public_methods_through_the_app(make_settings, clock):
         assert response.status_code == 405 and response.headers["allow"] == "POST"
 
 
-# F7: submit-time DNS
+# Submit-time DNS
 
 
 async def test_slow_dns_at_submit_is_a_503_within_the_deadline(make_settings, clock):
@@ -250,7 +250,7 @@ async def test_dns_slots_full_is_a_503_with_retry_after(make_settings, clock):
         assert third.status_code == 202, third.text
 
 
-# F8
+# Host header
 
 
 async def test_no_slash_redirect_with_a_foreign_host(make_settings, clock):

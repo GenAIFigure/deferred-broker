@@ -48,8 +48,9 @@ async def completed_job(client, app, clock) -> str:
 
 
 async def test_overlapping_identical_continues_start_one_turn(make_settings, clock):
-    # The reviewer's case: the vendor completes each create at once, so after the first
-    # continue the job is continuable again when the second one gets the lock.
+    # Two overlapping identical continues: the vendor completes each create at once, so
+    # after the first continue the job is continuable again when the second one gets the
+    # lock.
     vendor = Vendor(clock)
     async with running(make_settings(), providers={"fake": vendor}, clock=clock) as (client, app):
         job_id = await completed_job(client, app, clock)

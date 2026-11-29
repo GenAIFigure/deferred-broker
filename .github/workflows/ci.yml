@@ -29,6 +29,12 @@ jobs:
       - run: uv run --locked ruff format --check .
       - run: uv run --locked mypy src
       - run: uv run --locked pytest -q
+      # Installs exactly the build constraints next to the project and checks that every
+      # requirement of the pinned backend, its editable hook included, is one of them.
+      - name: Build backend requirements are pinned
+        run: |
+          uv run --locked python -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["tool"]["uv"]["build-constraint-dependencies"]))' > "$RUNNER_TEMP/build-constraints.txt"
+          BROKER_CHECK_BUILD_BACKEND=1 uv run --locked --with-requirements "$RUNNER_TEMP/build-constraints.txt" pytest -q tests/unit/test_build_constraints.py
 
   docker:
     runs-on: ubuntu-latest

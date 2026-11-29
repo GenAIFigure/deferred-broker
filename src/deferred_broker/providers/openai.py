@@ -37,6 +37,7 @@ import httpx
 from pydantic import SecretStr
 
 from deferred_broker.logging import get_logger, sanitise
+from deferred_broker.pricing import USAGE_UNCOUNTED, USAGE_UNDOCUMENTED
 from deferred_broker.providers import http
 from deferred_broker.providers.base import (
     ToolCall,
@@ -74,7 +75,18 @@ def _int(value: Any) -> int:
     return value if isinstance(value, int) else 0
 
 
+# Usage counts without which a turn's usage is unknown; see parse_usage.
+REQUIRED_USAGE_KEYS = ("input_tokens", "output_tokens")
+# Outcomes whose billing the vendor pages cited above do not document: their usage
+# is kept and shown, but never counted as confirmed money.
+UNDOCUMENTED_BILLING = frozenset({JobState.FAILED, JobState.CANCELLED})
+
+
 def parse_usage(raw: Any) -> Usage | None:
+    """The usage object as Usage, or None when it is absent or lacks a required count.
+
+    A missing ``input_tokens`` or ``output_tokens`` is an unknown count, not zero.
+    """
     if not isinstance(raw, dict):
         return None
     in_details = raw.get("input_tokens_details") or {}
@@ -86,6 +98,8 @@ def parse_usage(raw: Any) -> Usage | None:
     else:
         # Unverified: cache writes without a TTL breakdown are priced as 30-minute writes.
         write_30m, write_12h = writes, 0
+    if not all(isinstance(raw.get(k), int) for k in REQUIRED_USAGE_KEYS):
+        return None
     return Usage(
         input_tokens=_int(raw.get("input_tokens")),
         cached_input_tokens=_int(in_details.get("cached_tokens")),
@@ -140,15 +154,25 @@ def parse_response(data: dict[str, Any]) -> TurnStatus:
     # The response names the tier that served it, which "may be different from the
     # value set in the parameter" (Responses create reference, checked 2026-11-29).
     tier = data.get("service_tier")
+    usage = parse_usage(data.get("usage"))
+    basis: str | None = None
+    if usage is None and isinstance(data.get("usage"), dict):
+        # A usage object without a required count: the token counts are unknown.
+        basis = USAGE_UNCOUNTED
+    elif usage is not None and state in UNDOCUMENTED_BILLING:
+        # Whether a failed or cancelled response is billed for the usage it reports is
+        # not documented, so its money stays apart from the confirmed totals.
+        basis = USAGE_UNDOCUMENTED
     return TurnStatus(
         state=state,
         vendor_status=status,
         output_text="".join(texts) if texts else None,
-        usage=parse_usage(data.get("usage")),
+        usage=usage,
         error=sanitise(error),
         tool_calls=tuple(calls),
         vendor_tier=tier if isinstance(tier, str) and tier else None,
         refusal="".join(refusals) if refusals else None,
+        usage_basis=basis,
     )
 
 

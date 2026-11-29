@@ -39,8 +39,9 @@ VENDOR_ID = "fake:fake-ok:soonest:first:1800000000000:aa"
 
 
 def build_v12(path: Path, jobs: list[tuple[str, list | None]], *, deep: int = 0) -> None:
-    """A database as 1.2 leaves it after a stop: schema 6, secure_delete on, WAL mode,
-    the latest writes still in the -wal file (the process exits without closing)."""
+    """A database at schema 6, the last before the tool declaration sweep, after a stop:
+    secure_delete on, WAL mode, the latest writes still in the -wal file (the process
+    exits without closing)."""
     code = textwrap.dedent(
         f"""
         import json, os, sqlite3
@@ -116,7 +117,7 @@ def test_migration_7_removes_stored_credentials_from_the_files(tmp_path):
     assert residue(path)  # 1.2 left the credentials in the database files
 
     store = Store(str(path))
-    assert store.schema_version() == len(MIGRATIONS) == 7
+    assert store.schema_version() == len(MIGRATIONS)
     tools, flag = row(store, "job_cred")
     assert flag == 1
     assert tools == redact_tool_credentials(CREDENTIAL_TOOLS)
@@ -150,11 +151,11 @@ def test_a_sweep_stopped_part_way_continues_on_the_next_start(tmp_path):
         import deferred_broker.store as store_module
         real = store_module.redact_tool_credentials
         calls = []
-        def stop_in_second_batch(tools):
+        def stop_in_second_batch(tools, **options):
             calls.append(1)
             if len(calls) > {REDACT_BATCH!r}:
                 os._exit(0)
-            return real(tools)
+            return real(tools, **options)
         store_module.redact_tool_credentials = stop_in_second_batch
         store_module.Store({str(path)!r})
         """
@@ -196,15 +197,17 @@ def test_a_busy_checkpoint_leaves_the_pending_row_for_the_retention_sweep(tmp_pa
     store.close()
 
 
-def test_a_row_nested_too_deep_to_copy_loses_its_declarations(tmp_path):
+def test_a_deeply_nested_row_keeps_everything_but_its_credentials(tmp_path):
     path = tmp_path / "broker.db"
     build_v12(path, [("job_clean", CLEAN_TOOLS)], deep=600)
     store = Store(str(path))
-    # 1.2 had no depth limit: such rows could not be shown (job detail failed) or
-    # checked reliably, so their declarations are dropped, credentials or not.
-    assert row(store, "job_deep") == (None, 1)
-    assert row(store, "job_deep_plain") == (None, 1)
-    assert store.get_job("job_deep_plain").tools_redacted is True
+    # 1.2 had no depth limit. The sweep is iterative, so a deep row is checked like
+    # any other: only the credential goes, and a clean deep row is left as stored.
+    tools, flag = row(store, "job_deep")
+    assert flag == 1 and "authorization" not in tools[0] and "x" in tools[0]
+    plain, flag = row(store, "job_deep_plain")
+    assert flag == 0 and plain[0]["type"] == "function" and "x" in plain[0]
+    assert store.get_job("job_deep_plain").tools_redacted is False
     assert row(store, "job_clean") == (CLEAN_TOOLS, 0)
     assert not residue(path)
     store.close()

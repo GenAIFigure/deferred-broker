@@ -4,13 +4,15 @@ Uses the cheapest window model (gpt-6-luna), a tiny prompt, a small output cap
 and the 2h window. Set BROKER_LIVE_TIMEOUT_SECONDS to bound the wait (default
 7800 s, the 2h target plus margin). Prints usage and the computed savings.
 
-Passes only when the turn completed with the requested answer, served at Standard
-processing (service_tier "default"), with usage the price table can price. The cap
-leaves room for reasoning tokens, which OpenAI counts in the output.
+Passes only when the turn completed with exactly the answer "ok" (see
+normalised_answer), served at Standard processing (service_tier "default"), with
+usage the price table can price. The cap leaves room for reasoning tokens, which
+OpenAI counts in the output.
 """
 
 import asyncio
 import os
+import string
 import time
 
 import pytest
@@ -27,6 +29,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 MODEL = "gpt-6-luna"
+
+
+def normalised_answer(text: str) -> str:
+    """The answer stripped, lower case and without trailing punctuation: "Ok." is "ok"."""
+    return text.strip().lower().rstrip(string.punctuation)
 
 
 async def test_two_hour_window_round_trip():
@@ -54,7 +61,8 @@ async def test_two_hour_window_round_trip():
             f"error={status.error} refusal={status.refusal}"
         )
         assert status.state is JobState.COMPLETED, status.error
-        assert status.output_text is not None and "ok" in status.output_text.lower()
+        assert status.output_text is not None
+        assert normalised_answer(status.output_text) == "ok", status.output_text
         assert status.vendor_tier == "default"
         assert status.usage is not None and status.usage.output_tokens > 0
         cost = PriceTable.load_default().cost("openai", MODEL, "2h", status.usage, time.time())

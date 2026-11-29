@@ -53,7 +53,7 @@ def make_job(
     )
 
 
-def bill(store: Store, job_id: str, seq: int, usage: Usage, finished_at: float) -> int:
+def bill(store: Store, job_id: str, seq: int, usage: Usage | None, finished_at: float) -> int:
     turn = store.insert_turn(job_id, seq, 2.0, finished_at - 60)
     store.update_turn(turn.id, vendor_id=f"v_{job_id}_{seq}", state=JobState.IN_PROGRESS)
     store.update_turn(
@@ -372,6 +372,7 @@ def test_backfill_from_a_version_3_database(tmp_path):
                 finished,
             ),
         )
+        # A turn finished before 1.3 without usage is not counted, as 1.2 left it.
         if usage is not None:
             bill(reference, job_id, seq, usage, finished)
     conn.close()
@@ -381,7 +382,7 @@ def test_backfill_from_a_version_3_database(tmp_path):
     assert ledger_rows(store) == ledger_rows(reference)
     assert _savings_totals(store, None) == reference_totals(store, 0.0)
     unledgered = store._conn.execute(
-        "SELECT COUNT(*) FROM turns WHERE usage IS NOT NULL AND ledgered = 0"
+        "SELECT COUNT(*) FROM turns WHERE finished_at IS NOT NULL AND ledgered = 0"
     ).fetchone()[0]
     assert unledgered == 0
     store.close()

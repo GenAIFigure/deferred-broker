@@ -1,4 +1,4 @@
-"""Tool declarations that carry credentials are refused and redacted (finding F1)."""
+"""Tool declarations that carry credentials are refused and redacted."""
 
 import copy
 

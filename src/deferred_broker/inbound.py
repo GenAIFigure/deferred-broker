@@ -12,8 +12,12 @@ the adapter. Payload fields other than ``data.id`` are never used for state.
 
 The verified ``webhook-id`` is kept for the rest of the signature window, so a
 vendor retry or a replay of the same delivery is answered 200 ``duplicate`` and
-schedules nothing again. The handler never waits for the job's lock: the re-fetch
-request is written as the turn's next poll time and the poller coalesces it.
+schedules nothing again. An event for a response id that no turn has (yet) is answered
+``ignored`` and not kept, so a repeat of it is handled again. The handler never waits
+for the job's lock: the re-fetch request is stored with the turn
+(``Poller.request_poll``) and stays open until a fetch that started after it is
+recorded, so neither a cancel that reschedules the turn nor a restart can drop it while
+the webhook-id makes the vendor's retry a duplicate.
 """
 
 from __future__ import annotations
@@ -84,17 +88,24 @@ async def openai_webhook(request: Request) -> dict[str, str]:
         event_type, response_id = None, None
     store: Store = request.app.state.store
     poller: Poller = request.app.state.poller
+    response_event = event_type in RESPONSE_EVENTS and isinstance(response_id, str)
     # Synchronous from here: the id and the poll request commit together, so a stop
     # cannot keep the id (and drop the vendor's retry as a duplicate) without the poll.
     with store.transaction():
+        turn = store.find_turn_by_vendor_id("openai", response_id) if response_event else None
+        if response_event and turn is None:
+            # No turn has this vendor id, or not yet: the event can come in while the
+            # create that returns the id is still in flight. Nothing was done, so there
+            # is nothing to deduplicate, and keeping the webhook-id would make a repeat
+            # of this delivery a duplicate once the id is recorded, when it could ask for
+            # the fetch. A repeat costs one lookup by vendor id, as a duplicate does.
+            log.info("webhook event for no known turn, not kept as seen")
+            return {"status": "ignored"}
         if not store.record_inbound_delivery(
             "openai", seen_id_key(headers["webhook-id"]), now + SEEN_ID_SECONDS, now
         ):
             log.info("webhook delivery seen before, not scheduled again")
             return {"status": "duplicate"}
-        if event_type not in RESPONSE_EVENTS or not isinstance(response_id, str):
-            return {"status": "ignored"}
-        turn = store.find_turn_by_vendor_id("openai", response_id)
         if turn is None or not poller.request_poll(turn):
             return {"status": "ignored"}
     log.info("webhook scheduled re-fetch", extra={"turn_id": turn.id, "event": event_type})

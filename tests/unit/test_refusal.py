@@ -1,4 +1,4 @@
-"""F20: an OpenAI refusal keeps its explanation, apart from the output text."""
+"""An OpenAI refusal keeps its explanation, apart from the output text."""
 
 from __future__ import annotations
 

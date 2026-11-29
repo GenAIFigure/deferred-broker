@@ -1,6 +1,6 @@
-"""Review round of the 1.3 fixes: webhook URL separators (N1), tool credential carriers
-(N3), schema key spellings (S5), undiscounted tiers in the ledger (N5), startup error
-text, submit DNS timeout (N6) and the image admission limit (F7)."""
+"""Webhook URL separators, tool credential carriers, schema key spellings, undiscounted
+tiers in the ledger, startup error text, the submit DNS timeout and the image admission
+limit."""
 
 from __future__ import annotations
 
@@ -39,8 +39,8 @@ from deferred_broker.tool_policy import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-KEY_A = "whsec_" + base64.b64encode(b"review-endpoint-a-0123456789abcd").decode()
-SECRET = "SENTINEL-review-0123456789"
+KEY_A = "whsec_" + base64.b64encode(b"webhook-endpoint-a-0123456789abc").decode()
+SECRET = "SENTINEL-value-0123456789"
 MCP = {"type": "mcp", "server_label": "wiki", "server_url": "https://mcp.example.com/sse"}
 
 
@@ -48,7 +48,7 @@ def settings(**env: str) -> Settings:
     return Settings.from_env({"BROKER_API_TOKEN": TOKEN, **env})
 
 
-# N1: an encoded or literal separator never matches, and is refused
+# An encoded or literal separator never matches, and is refused
 
 
 SEPARATOR_URLS = [
@@ -92,7 +92,7 @@ def test_a_prefix_with_a_backslash_is_refused_at_startup():
         settings(BROKER_WEBHOOK_ENDPOINTS=endpoints)
 
 
-# N6: a refused prefix is quoted without userinfo, query or fragment
+# A refused prefix is quoted without userinfo, query or fragment
 
 
 def test_a_refused_prefix_is_quoted_without_userinfo_or_query():
@@ -112,7 +112,7 @@ def test_shown_prefix_keeps_scheme_host_port_and_path_only():
     assert len(shown_prefix("https://h.example/" + "a" * 1000)) == 202
 
 
-# N3: more credential carriers in tool declarations
+# More credential carriers in tool declarations
 
 
 @pytest.mark.parametrize(
@@ -194,12 +194,14 @@ def test_a_file_search_filter_key_is_not_a_credential():
     assert credential_paths([{"type": "x", "key": "region"}]) == ["tools[0].key"]
 
 
-def test_a_token_in_the_url_path_is_a_documented_limit():
-    # Not detected: a long opaque path segment is also how ordinary ids look.
+def test_a_short_opaque_path_segment_is_not_treated_as_a_credential():
+    # Under 32 characters and without a known credential format, a path segment looks
+    # like an ordinary id, so it is accepted. Longer opaque segments and known formats
+    # are refused (tests/unit/test_tool_url_credentials.py).
     assert credential_paths([{**MCP, "server_url": f"https://m.example/{SECRET}/sse"}]) == []
 
 
-# S5: schema keys match in any spelling
+# Schema keys match in any spelling
 
 
 @pytest.mark.parametrize(
@@ -230,14 +232,17 @@ def test_a_credential_beside_a_camel_case_schema_is_still_found():
     assert credential_paths([tool]) == ["tools[0].apiKey"]
 
 
-# N5: undiscounted tiers are confirmed from final usage
+# Undiscounted tiers are confirmed from final usage
 
 
 def test_undiscounted_tiers_are_confirmed_without_a_vendor_tier_match():
-    for vendor_tier in (None, "standard", "default", "priority"):
+    assert billing_class("google", "standard", USAGE_FINAL, None, discounted=False) == CONFIRMED
+    # A named tier that differs from the priced one is never confirmed; Google Standard
+    # has no documented value, so any named tier differs.
+    for vendor_tier in ("standard", "default", "priority", "deferred"):
         assert (
             billing_class("google", "standard", USAGE_FINAL, vendor_tier, discounted=False)
-            == CONFIRMED
+            == UNCONFIRMED
         )
     assert billing_class("google", "standard", USAGE_INTERIM, None, discounted=False) == UNCONFIRMED
     assert billing_class("google", "standard", USAGE_UNBILLED, None, discounted=False) == UNBILLED
@@ -258,7 +263,7 @@ def test_the_price_table_names_the_undiscounted_tiers():
     assert prices.discounted("openai", "nonexistent")
 
 
-# N6: a submit-time DNS timeout is transient
+# A submit-time DNS timeout is transient
 
 
 async def test_a_lookup_timeout_is_its_own_transient_error():
@@ -273,7 +278,7 @@ async def test_a_lookup_timeout_is_its_own_transient_error():
     assert not isinstance(caught.value, ResolveBusy)
 
 
-# F7: the image bounds requests in progress
+# The image bounds requests in progress
 
 
 def test_the_image_command_sets_an_admission_limit_and_keep_alive():

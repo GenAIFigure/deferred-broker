@@ -84,8 +84,13 @@ def main() -> None:
     print(f"{'job':<29} {'model':<16} {'tier':<9} {'state':<16} {'turns':>5} {'savings_usd':>12}")
     for job_id in ids:
         job = jobs[job_id]
-        savings = [t["cost"]["savings_usd"] for t in job["turns"] if t["cost"]]
-        total = f"{sum(float(s) for s in savings if s is not None):.6f}" if savings else "-"
+        # A turn whose amount is unknown has savings_usd null: show "-" rather than 0.
+        savings = [
+            t["cost"]["savings_usd"]
+            for t in job["turns"]
+            if t["cost"] and t["cost"]["savings_usd"] is not None
+        ]
+        total = f"{sum(float(s) for s in savings):.6f}" if savings else "-"
         print(
             f"{job_id:<29} {job['model']:<16} {job['tier']:<9} {job['state']:<16} "
             f"{len(job['turns']):>5} {total:>12}"

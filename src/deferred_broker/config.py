@@ -127,6 +127,26 @@ def endpoint_for(url: str, endpoints: tuple[WebhookEndpoint, ...]) -> WebhookEnd
     return best
 
 
+def registered_endpoint(
+    prefix: str, endpoints: tuple[WebhookEndpoint, ...]
+) -> WebhookEndpoint | None:
+    """The registration a job was submitted under, found by its recorded ``prefix``.
+
+    Compared as ``endpoint_for`` compares (scheme, host, effective port and path
+    segments), so a rotation that keeps the prefix but respells it (case of the host,
+    a default port, a trailing slash) still finds it. Startup refuses two prefixes
+    that compare equal, so at most one registration matches. None when the operator
+    removed it: its keys, and the permission to send there, are gone.
+    """
+    wanted = url_match_key(prefix)
+    if wanted is None:
+        return None
+    for endpoint in endpoints:
+        if url_match_key(endpoint.prefix) == wanted:
+            return endpoint
+    return None
+
+
 def _parse_endpoints(value: str) -> tuple[WebhookEndpoint, ...]:
     """Parse the registry JSON. Messages name prefixes and positions, never keys."""
 

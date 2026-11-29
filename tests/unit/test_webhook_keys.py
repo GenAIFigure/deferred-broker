@@ -1,4 +1,4 @@
-"""One key per webhook receiver (F2), expiry before sending (F11), timestamp syntax (F6)."""
+"""One key per webhook receiver, expiry before sending, and timestamp syntax."""
 
 import base64
 import json
@@ -84,7 +84,7 @@ async def submit_and_finish(client, app, clock, url: str) -> str:
     return response.json()["id"]
 
 
-# F2: a key per endpoint
+# A key per endpoint
 
 
 async def test_each_receiver_verifies_only_with_its_own_key(make_settings):
@@ -224,7 +224,7 @@ async def test_submit_refuses_an_unregistered_url_without_a_lookup(make_settings
         assert (await client.get("/jobs", headers=AUTH)).json()["jobs"][0]["id"] == ok.json()["id"]
 
 
-# F2: configuration
+# Configuration
 
 
 def test_old_shared_secret_is_refused_with_a_migration_message():
@@ -319,7 +319,7 @@ async def test_keys_stay_out_of_repr_health_and_startup_log(make_settings, clock
             assert secret not in text and secret[6:] not in text
 
 
-# F11: the maximum age is checked before anything is signed or sent
+# The maximum age is checked before anything is signed or sent
 
 
 async def test_expired_delivery_is_never_sent(make_settings):
@@ -360,7 +360,7 @@ async def test_expired_retry_is_not_sent_again(make_settings):
     assert len(capture.requests) == 1
 
 
-# F6: the timestamp is checked for syntax before any arithmetic
+# The timestamp is checked for syntax before any arithmetic
 
 
 @pytest.mark.parametrize(

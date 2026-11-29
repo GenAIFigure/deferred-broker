@@ -12,6 +12,7 @@ is None, a choice of one is a best-effort choice, and the job has no finish boun
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -260,9 +261,7 @@ def choose(
     tier, model, cost = options[0]
     target = tier.completion_target_hours
     planned = None if target is None else target * turns_expected
-    best_effort = (
-        f"best effort: {tier.key} has no vendor completion target, so the job has no finish bound"
-    )
+    best_effort = best_effort_note(tier)
     priced = "estimated tier cost" if cost.tier_usd is not None else "price unknown, by discount"
     if explicit_tier is not None:
         reason = f"tier {tier.key} set explicitly"
@@ -286,3 +285,41 @@ def choose(
         if skipped:
             reason += f"; not allowed by the operator price file: {', '.join(skipped)}"
     return Decision(tier.provider, model, tier, cost, planned, reason)
+
+
+def best_effort_note(tier: Tier) -> str:
+    return (
+        f"best effort: {tier.key} has no vendor completion target, so the job has no finish bound"
+    )
+
+
+# The automatic decision 1.2 stored for a deadline job on a tier without a target.
+_PLANNED_ZERO = re.compile(
+    r"(?P<key>\S+) plans 0h for (?P<turns>\d+) turn\(s\) within (?P<hours>[0-9.]+)h "
+    r"and is the cheapest of (?P<options>\d+) fitting option\(s\) \((?P<priced>[^)]*)\)"
+    r"(?P<rest>.*)",
+    re.DOTALL,
+)
+
+
+def best_effort_decision(tier: Tier, reason: str) -> str | None:
+    """The decision as 1.3 words it, for a best-effort job stored before 1.3; else None.
+
+    1.2 treated a tier without a vendor target as 0 hours, so its automatic decision
+    says "<tier> plans 0h ...", and an explicit one does not say it is best effort.
+    Job detail shows this text instead and keeps the stored one apart; the row itself
+    is never rewritten. Returns None for a decision that needs no change.
+    """
+    if not tier.best_effort or "best effort" in reason:
+        return None
+    note = best_effort_note(tier)
+    old = _PLANNED_ZERO.fullmatch(reason)
+    if old is not None and old["key"] == tier.key:
+        return (
+            f"{note}; it is the cheapest of {old['options']} option(s) within "
+            f"{old['hours']}h for {old['turns']} turn(s) ({old['priced']}){old['rest']}"
+        )
+    if " plans 0h " in reason:
+        # A wording this function does not know: the stored text stays apart only.
+        return note
+    return f"{reason}; {note}"

@@ -1,5 +1,5 @@
-"""FastAPI app factory. The lifespan starts the poller, the webhook dispatcher and,
-when retention is on, the purge task.
+"""FastAPI app factory. The lifespan starts the poller, the webhook dispatcher, the
+pending checkpoint task and, when retention is on, the purge task.
 
 Run with: ``uvicorn deferred_broker.app:create_app --factory --workers 1``. The
 broker must run as one process: SQLite and the per-job locks are process-local.
@@ -25,7 +25,7 @@ from deferred_broker.providers.base import Provider
 from deferred_broker.providers.fake import FakeProvider
 from deferred_broker.providers.google import AdcToken, GoogleProvider, StaticToken, TokenSource
 from deferred_broker.providers.openai import OpenAIProvider
-from deferred_broker.retention import Retention
+from deferred_broker.retention import Checkpointer, Retention
 from deferred_broker.ssrf import Resolver, SubmitResolver, system_resolver, vetted_client
 from deferred_broker.store import Store
 from deferred_broker.webhooks import WebhookQueue
@@ -99,6 +99,8 @@ def create_app(
         app.state.poller = poller
         app.state.webhooks = webhooks
         app.state.retention = retention
+        checkpointer = Checkpointer(store)
+        app.state.checkpointer = checkpointer
         # Submit-time lookups are bounded; deliveries resolve again at connect time
         # inside their own total limit (BROKER_WEBHOOK_TIMEOUT_SECONDS).
         app.state.resolver = SubmitResolver(
@@ -109,6 +111,19 @@ def create_app(
         poller.fail_stale_submits()
         # A stop between a turn write and its job write (older versions) is repaired here.
         poller.reconcile()
+        # Inbound poll requests are stored with their turn: one that a write before the
+        # stop pushed back is due again now.
+        poller.restore_poll_requests()
+        # Erased content (a purge, the version 7 sweep) leaves the database files only
+        # when a checkpoint succeeds. One left pending by a stop or a blocking reader is
+        # tried now, whether retention is on or not; the checkpoint task retries it.
+        try:
+            checkpointer.service()
+        except Exception:
+            log.exception("startup checkpoint error")
+        # Turns stopped for an answer over BROKER_VENDOR_MAX_RESPONSE_BYTES are polled
+        # again when the limit was raised for this start.
+        poller.resume_oversize_stops()
         log.info(
             "broker started",
             extra={
@@ -121,6 +136,8 @@ def create_app(
             tasks = [
                 asyncio.create_task(poller.run(), name="poller"),
                 asyncio.create_task(webhooks.run(), name="webhooks"),
+                # Not tied to retention: the version 7 sweep leaves pending checkpoints too.
+                asyncio.create_task(checkpointer.run(), name="checkpoint"),
             ]
             if retention.enabled:
                 tasks.append(asyncio.create_task(retention.run(), name="retention"))

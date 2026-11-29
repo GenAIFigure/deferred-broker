@@ -1,4 +1,4 @@
-"""F17: a tier without a vendor completion target is best effort, with no finish bound."""
+"""A tier without a vendor completion target is best effort, with no finish bound."""
 
 from __future__ import annotations
 

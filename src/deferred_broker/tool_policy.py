@@ -17,15 +17,72 @@ Only configuration objects are inspected. Schema fields (``parameters``,
 ``parametersJsonSchema``) describe the function's own arguments, where a property
 called ``token`` or ``password`` is legitimate, so they are skipped.
 
-A URL counts as carrying a credential when it has userinfo or a credential-named
+A URL counts as carrying a credential when it has userinfo, a credential-named
 query or fragment parameter (``token``, ``key``, ``sig``, ``X-Goog-Signature`` and
-the like). URL-named fields are checked whatever their value looks like; any other
-string, list elements included, is checked when its whole value is an absolute URL.
+the like), or a path segment, query value or fragment value that looks like a secret
+(``secret_like`` with ``opaque=True``). Each path segment, query value and fragment
+value is percent-decoded first (``+`` stays ``+``), so a standard base64 secret sent
+as ``%2F`` and ``%2B`` is checked as one run. URL-named fields are checked whatever
+their value looks like; any other string, list elements included, is checked when
+its whole value is an absolute URL. A ``data:`` URL (an image passed inline, for
+example the image generation tool's ``input_image_mask.image_url``) is content, not
+an address: no URL rule applies to it, only the known formats below.
+
+A value looks like a secret when it holds a well-known credential format
+(``_KNOWN_TOKEN``: ``sk-`` API keys of OpenAI and other vendors, Stripe, GitHub,
+GitLab, Slack, AWS access key ids, Google API keys and OAuth tokens, Hugging Face,
+npm, PyPI, Shopify, SendGrid, ``whsec_`` secrets, and JWTs). That applies to every
+configuration string under any field name, prose included: a tool ``description``
+that quotes an example key such as ``AKIAIOSFODNN7EXAMPLE`` is refused, because an
+example and a pasted live key have the same shape.
+
+Inside a URL only, an opaque run also counts (``_opaque``): at least 32 characters
+from the base64, base64url and hex alphabet (``A-Z a-z 0-9 - _ . ~ + / =``) after
+hyphenated UUIDs are taken out, that holds a run of 32 or more hex digits with both
+letters and digits, or that mixes letters and digits (or, without digits, both
+cases) with a class change (lower, upper, digit) at 1 in 5 characters or more (1 in
+2.2 without digits). Random keys change class at about 1 in 2 characters, slugs,
+dates and version strings at 1 in 10 or less. A run with both cases is taken for a
+CamelCase name instead when at least 70 percent of its letters and digits form words
+(a capital or lowercase letter followed by two or more lowercase letters, with a
+vowel); in random keys of 32 characters or more that share is about 50 percent or
+less in 99 percent of samples. A whole path segment that is a lowercase SHA-1 or SHA-256
+hex digest (40 or 64 hex digits, optionally ``sha1:``, ``sha256:`` or ``sha512:``
+with 128) is taken for a commit or content hash and accepted; the same digits as a
+query or fragment value are still refused.
+
+Measured on seeded random samples, 4,000 per shape, each percent-encoded as a query
+value: missed are 0.17 percent of standard base64 keys of 32 characters, 0.05 of 40,
+0.03 of 44 and none of 64 (``+``, ``/`` and ``=`` included), 0.05 of 40-character
+AWS-style secret keys, 0.03 of base64url and of base62 keys, 0.6 of lowercase and
+0.9 of uppercase base36 keys, and no hex key; 0.17 percent of all 44,000. Missed
+keys are nearly all keys without digits or base36 keys with few digit runs. As a
+whole path segment, lowercase hex keys of exactly 40 or 64 digits are accepted as
+digests as well (5.8 percent of hex keys of 32 to 64 digits). Wrongly refused, in
+either place, are 0.07 to 0.25 percent of generated CamelCase names with digits
+(software and dictionary words, with acronyms and versions), 0.23 to 0.25 percent of
+kebab-case and snake_case slugs with digits and versions, 0.5 percent of slugs around
+a CamelCase name, and no dotted names with versions and dates; 0.21 percent of all
+32,000.
 
 Limits: the check is by name and shape, a guard against accidental disclosure, not
-a guarantee. A token embedded in a URL path (``https://host/<token>/sse``) or in a
-field with an unremarkable name is not detected: a long opaque path segment is also
-how many ordinary ids look, so treating one as a credential would refuse valid tools.
+a guarantee. Not detected: a credential shorter than 32 characters in a URL with no
+known prefix, a lowercase hex credential of exactly 40 or 64 digits as a whole path
+segment (it has the shape of a commit or content hash), a credential in a host name
+label (unless it has a known prefix), an opaque credential outside a URL under an
+unremarkable field name, and a credential split over several fields. Refused
+although not a credential: a URL path segment, query value or fragment value of 32
+or more random-looking characters, such as a 32-character hex id or MD5 (use the
+hyphenated UUID form), an uppercase hex digest, a hex digest as a query value, an
+IPFS CID, or a base64 value.
+
+Rows stored before the submit check are scrubbed at startup with the precise rules
+only (``opaque=False``): credential names, userinfo, credential-named parameters,
+known formats, JWTs and ``Bearer`` values. The opaque rule can be wrong, and a
+rewrite of a stored row is permanent and blocks continuation of that job, so it
+never rewrites one. Job detail applies the full rule set to what it shows, so a
+legacy URL that only the opaque rule flags is shown with ``REDACTED`` while the
+stored declaration is kept and resent unchanged.
 
 Declarations are also bounded in size and nesting (``check_tool_bounds``): they are
 stored, resent on every turn and returned in job detail, and a declaration nested a
@@ -34,12 +91,12 @@ few hundred levels deep can be stored but never serialised again.
 
 from __future__ import annotations
 
-import copy
+import itertools
 import json
 import re
 from collections.abc import Iterator
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 # Values under these keys are JSON schemas or grammars, not configuration. Compared
 # after normalising like credential names, so camelCase spellings match too.
@@ -123,6 +180,51 @@ _ABSOLUTE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
 _FILTER_TYPES = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "in", "nin"})
 # A whole value of the form "Bearer <token>", under any key name.
 _BEARER_VALUE = re.compile(r"bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+# Well-known credential formats, as a token not preceded by a letter or digit. Each has
+# a minimum length, so a word such as "sk-learn" or "task-runner" does not match.
+_KNOWN_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"sk-[A-Za-z0-9_-]{32,}"  # sk- API keys (OpenAI sk-, sk-proj-, sk-svcacct-, others)
+    r"|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"  # Stripe secret and restricted keys
+    r"|whsec_[A-Za-z0-9+/=]{16,}"  # Standard Webhooks secrets
+    r"|gh[pousr]_[A-Za-z0-9]{30,}"  # GitHub tokens
+    r"|github_pat_[A-Za-z0-9_]{30,}"
+    r"|glpat-[A-Za-z0-9_-]{20,}"  # GitLab personal access tokens
+    r"|xox[abposre]-[A-Za-z0-9-]{10,}"  # Slack tokens
+    r"|xapp-[A-Za-z0-9-]{10,}"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}"  # AWS access key ids
+    r"|AIza[A-Za-z0-9_-]{35}"  # Google API keys
+    r"|ya29\.[A-Za-z0-9_-]{20,}"  # Google OAuth access tokens
+    r"|hf_[A-Za-z0-9]{30,}"  # Hugging Face
+    r"|npm_[A-Za-z0-9]{36}"
+    r"|pypi-[A-Za-z0-9_-]{50,}"
+    r"|shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}"  # Shopify
+    r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"  # SendGrid
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*"  # JWT (JWS compact)
+    r")"
+)
+# Opaque runs in a URL (see the module docstring for the rule and its measured miss rate).
+OPAQUE_MIN_LENGTH = 32
+# ``/`` is in the alphabet because standard base64 uses it; a literal ``/`` in a path
+# separates segments before this applies, a decoded ``%2F`` does not.
+_OPAQUE_RUN = re.compile(r"[A-Za-z0-9._~+/=-]{%d,}" % OPAQUE_MIN_LENGTH)  # noqa: UP031
+_HEX_RUN = re.compile(r"[0-9a-fA-F]{%d,}" % OPAQUE_MIN_LENGTH)  # noqa: UP031
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+# A whole path segment of this shape is a commit or content hash (git, OCI digests).
+_DIGEST_SEGMENT = re.compile(
+    r"(?:sha1:)?[0-9a-f]{40}|(?:sha256:)?[0-9a-f]{64}|sha512:[0-9a-f]{128}"
+)
+# Class changes (lower, upper, digit) per character from which a run counts as random,
+# and the higher bar for a run without digits (mixed case only).
+_OPAQUE_CHANGE_RATE = 0.2
+_OPAQUE_CHANGE_RATE_NO_DIGITS = 0.45
+# CamelCase: the share of a mixed-case run's letters and digits that form words, from
+# which it is taken for a name. Tokens split at case and digit boundaries; a word is a
+# capital or lowercase letter followed by two or more lowercase letters, with a vowel.
+_CAMEL_TOKEN = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+")
+_WORD = re.compile(r"[A-Z]?[a-z]{2,}")
+_VOWELS = frozenset("aeiouyAEIOUY")
+_CAMEL_WORD_SHARE = 0.7
 REDACTED = "REDACTED"
 _MAX_REPORTED = 5
 # Nesting levels of one tool declaration, the tool object being level 1, and of
@@ -176,21 +278,102 @@ def _credential_field(name: str, container: Any) -> bool:
     return True
 
 
-def _url_has_credentials(value: str) -> bool:
-    """True for a URL with userinfo or a credential-named query or fragment parameter.
+def _char_class(char: str) -> str:
+    if char.isdigit():
+        return "d"
+    return "u" if char.isupper() else "l"
 
-    A URL that does not parse counts as carrying one when it has an ``@`` or a ``?``,
-    so a malformed value cannot slip past the check.
+
+def _camel_case_name(run: str, letters_and_digits: int) -> bool:
+    """True when most of ``run`` is words, as in ``GetOrderHistoryByRegionV2Endpoint``."""
+    words = sum(
+        len(token)
+        for token in _CAMEL_TOKEN.findall(run)
+        if _WORD.fullmatch(token) and not _VOWELS.isdisjoint(token)
+    )
+    return words >= _CAMEL_WORD_SHARE * letters_and_digits
+
+
+def _opaque(text: str) -> bool:
+    """True when ``text`` holds a long random-looking run (the rule is in the docstring)."""
+    for match in _OPAQUE_RUN.finditer(_UUID.sub(" ", text)):
+        run = match.group()
+        for hex_run in _HEX_RUN.findall(run):
+            if any(c.isdigit() for c in hex_run) and any(c.isalpha() for c in hex_run):
+                return True
+        # Separators count toward the length, not toward the class changes.
+        classes = [_char_class(c) for c in run if c.isascii() and c.isalnum()]
+        if len(classes) < 2:
+            continue
+        changes = sum(1 for a, b in itertools.pairwise(classes) if a != b)
+        rate = changes / (len(classes) - 1)
+        kinds = set(classes)
+        if {"l", "u"} <= kinds and _camel_case_name(run, len(classes)):
+            continue
+        if "d" in kinds and kinds & {"l", "u"} and rate >= _OPAQUE_CHANGE_RATE:
+            return True
+        if "d" not in kinds and {"l", "u"} <= kinds and rate >= _OPAQUE_CHANGE_RATE_NO_DIGITS:
+            return True
+    return False
+
+
+def secret_like(text: str, *, opaque: bool = False) -> bool:
+    """True for text holding a well-known credential format or a JWT.
+
+    With ``opaque`` (URL path segments, query and fragment values) a long
+    random-looking run counts as well. ``REDACTED`` never counts.
+    """
+    if not text or text == REDACTED:
+        return False
+    return _KNOWN_TOKEN.search(text) is not None or (opaque and _opaque(text))
+
+
+def _data_url(value: str) -> bool:
+    return value.lstrip()[:5].lower() == "data:"
+
+
+def _params(text: str) -> list[tuple[str, str, str]]:
+    """``(raw piece, name, value)`` of each ``&``-separated query or fragment part.
+
+    Name and value are percent-decoded with ``unquote`` rather than form decoding, so
+    the ``+`` of a base64 value stays part of the run instead of becoming a space.
+    """
+    pairs = []
+    for piece in text.split("&"):
+        if piece:
+            name, _, value = piece.partition("=")
+            pairs.append((piece, unquote(name), unquote(value)))
+    return pairs
+
+
+def _secret_segment(segment: str, *, opaque: bool) -> bool:
+    """A secret-like path segment (raw, as split on ``/``), percent-decoded first."""
+    decoded = unquote(segment)
+    if opaque and _DIGEST_SEGMENT.fullmatch(decoded):
+        # A commit or content hash. All hex digits, so no known format either.
+        return False
+    return secret_like(decoded, opaque=opaque)
+
+
+def _url_has_credentials(value: str, *, opaque: bool = True) -> bool:
+    """True for a URL with userinfo, a credential-named parameter or a secret-like part.
+
+    Secret-like parts are path segments, query and fragment names and values, each
+    percent-decoded. Without ``opaque`` only known formats count as secret-like (the
+    precise rules). A URL that does not parse counts as carrying one when it has an
+    ``@`` or a ``?`` or anything secret-like, so a malformed value cannot slip past.
     """
     try:
         parts = urlsplit(value.strip())
-        params = parse_qsl(parts.query, keep_blank_values=True)
-        params += parse_qsl(parts.fragment, keep_blank_values=True)
     except ValueError:
-        return "@" in value or "?" in value
+        return "@" in value or "?" in value or secret_like(unquote(value), opaque=opaque)
+    params = _params(parts.query) + _params(parts.fragment)
     # An empty or already redacted value carries nothing.
-    return "@" in parts.netloc or any(
-        _credential_param(k) and v not in ("", REDACTED) for k, v in params
+    return (
+        "@" in parts.netloc
+        or any(_credential_param(k) and v not in ("", REDACTED) for _, k, v in params)
+        or any(secret_like(k, opaque=opaque) or secret_like(v, opaque=opaque) for _, k, v in params)
+        or any(_secret_segment(seg, opaque=opaque) for seg in parts.path.split("/"))
     )
 
 
@@ -241,28 +424,39 @@ def _bearer_value(value: Any) -> bool:
     return isinstance(value, str) and _BEARER_VALUE.fullmatch(value.strip()) is not None
 
 
-def _url_value(name: str, value: Any) -> bool:
+def _token_value(value: Any) -> bool:
+    """A string under any field name that holds a well-known credential format."""
+    return isinstance(value, str) and secret_like(value)
+
+
+def _url_value(name: str, value: Any, *, opaque: bool = True) -> bool:
     """A string that is (or, under a URL-named key, is meant as) a URL with a credential.
 
     Under a URL-named key every value is checked, so a malformed one cannot slip past.
     Any other string, a list element included, is checked when the whole value is an
-    absolute URL, so prose that merely mentions a URL is not refused.
+    absolute URL, so prose that merely mentions a URL is not refused. A ``data:`` URL
+    is inline content, so no URL rule applies to it.
     """
-    if not isinstance(value, str):
+    if not isinstance(value, str) or _data_url(value):
         return False
     if not (name and _url_key(name)) and _ABSOLUTE_URL.fullmatch(value.strip()) is None:
         return False
-    return _url_has_credentials(value)
+    return _url_has_credentials(value, opaque=opaque)
 
 
-def credential_paths(tools: list[Any] | None) -> list[str]:
-    """Paths such as ``tools[0].authorization`` of fields that carry a credential."""
+def credential_paths(tools: list[Any] | None, *, opaque: bool = True) -> list[str]:
+    """Paths such as ``tools[0].authorization`` of fields that carry a credential.
+
+    ``opaque=False`` applies the precise rules only: the opaque URL rule is left out
+    (see the module docstring).
+    """
     return [
         path
         for path, name, container, _, value in _walk(tools or [])
         if (_credential_field(name, container) and not _empty(value))
-        or _url_value(name, value)
+        or _url_value(name, value, opaque=opaque)
         or _bearer_value(value)
+        or _token_value(value)
     ]
 
 
@@ -330,52 +524,121 @@ def check_tools(tools: list[Any] | None) -> str | None:
     )
 
 
-def _redact_url(value: str) -> str:
+def _redact_url(value: str, *, opaque: bool = True) -> str:
     try:
         parts = urlsplit(value.strip())
-        query = parse_qsl(parts.query, keep_blank_values=True)
-        fragment = parse_qsl(parts.fragment, keep_blank_values=True)
     except ValueError:
         return REDACTED
 
-    def scrub(params: list[tuple[str, str]]) -> str:
-        cleaned = [(k, REDACTED if _credential_param(k) else v) for k, v in params]
-        return urlencode(cleaned, quote_via=quote)
+    def scrub(text: str) -> str:
+        # Only an offending name or value is replaced; every other part keeps its
+        # original spelling.
+        pieces = []
+        for piece, name, param in _params(text):
+            if "=" not in piece:
+                pieces.append(REDACTED if secret_like(name, opaque=opaque) else piece)
+                continue
+            raw_name, _, raw_value = piece.partition("=")
+            if secret_like(name, opaque=opaque):
+                raw_name = REDACTED
+            if (
+                (_credential_param(name) and param not in ("", REDACTED))
+                or secret_like(param, opaque=opaque)
+                or secret_like(name)
+            ):
+                raw_value = REDACTED
+            pieces.append(f"{raw_name}={raw_value}")
+        return "&".join(pieces)
 
     netloc = parts.netloc.rsplit("@", 1)[-1]
-    return urlunsplit(
-        (
-            parts.scheme,
-            netloc,
-            parts.path,
-            scrub(query) if query else parts.query,
-            scrub(fragment) if fragment else parts.fragment,
-        )
+    path = "/".join(
+        REDACTED if _secret_segment(seg, opaque=opaque) else seg for seg in parts.path.split("/")
     )
+    url = urlunsplit((parts.scheme, netloc, path, scrub(parts.query), scrub(parts.fragment)))
+    # A known format elsewhere (a host name label, for example) is cut out as well.
+    return _KNOWN_TOKEN.sub(REDACTED, url)
 
 
-def redact_tool_credentials(tools: list[Any] | None) -> list[Any] | None:
+def _copy(value: Any) -> Any:
+    """A deep copy of JSON-shaped data, iterative so any stored depth can be copied.
+
+    copy.deepcopy recurses about three frames per level and fails from about 330
+    levels; tool declarations stored by 1.2 had no depth limit.
+    """
+    if not isinstance(value, dict | list):
+        return value
+    root: dict[str, Any] | list[Any] = {} if isinstance(value, dict) else []
+    stack: list[tuple[Any, Any]] = [(value, root)]
+    while stack:
+        source, target = stack.pop()
+        items = source.items() if isinstance(source, dict) else enumerate(source)
+        for key, item in items:
+            child: Any = item
+            if isinstance(item, dict | list):
+                child = {} if isinstance(item, dict) else []
+                stack.append((item, child))
+            if isinstance(target, dict):
+                target[key] = child
+            else:
+                target.append(child)
+    return root
+
+
+def redact_tool_credentials(tools: list[Any] | None, *, opaque: bool = True) -> list[Any] | None:
     """A copy of ``tools`` without credential fields; the input is not changed.
 
-    Credential-named fields are removed, credentials in URL fields and
-    ``Bearer ...`` values are replaced by ``REDACTED``. Schema fields stay as they
-    are. For job detail, and for scrubbing rows stored before the submit check.
+    Credential-named fields are removed, credentials in URL fields (userinfo,
+    parameters, secret-like path segments), ``Bearer ...`` values and well-known
+    credential formats in other strings are replaced by ``REDACTED``. Schema fields
+    stay as they are. For job detail (full rules), and with ``opaque=False`` for
+    scrubbing rows stored before the submit check (precise rules only, see the
+    module docstring). Iterative throughout, so a declaration of any depth is handled.
     """
     if tools is None:
         return None
-    result = copy.deepcopy(tools)
+    result: list[Any] = _copy(tools)
     removals: list[tuple[dict[str, Any], Any]] = []
     replacements: list[tuple[Container, str | int, str]] = []
     # Edits are applied after the walk, so the walk sees a stable tree.
     for _, name, container, slot, value in _walk(result):
         if _credential_field(name, container) and isinstance(container, dict):
             removals.append((container, slot))
-        elif _url_value(name, value):
-            replacements.append((container, slot, _redact_url(value)))
+        elif _url_value(name, value, opaque=opaque):
+            replacements.append((container, slot, _redact_url(value, opaque=opaque)))
         elif _bearer_value(value):
             replacements.append((container, slot, REDACTED))
+        elif _token_value(value):
+            replacements.append((container, slot, _KNOWN_TOKEN.sub(REDACTED, value)))
     for container, slot, new in replacements:
         container[slot] = new  # type: ignore[index]
     for parent, key in removals:
         parent.pop(key, None)
     return result
+
+
+def tools_for_view(tools: list[Any] | None) -> list[Any] | None:
+    """Tool declarations as job detail shows them: redacted, and bounded in depth.
+
+    The full rule set applies, opaque URL parts included, to what is shown only: a
+    legacy declaration that the startup scrub kept because only the opaque rule flags
+    it is shown with ``REDACTED`` and still stored and resent unchanged.
+
+    A declaration nested deeper than TOOLS_MAX_DEPTH can only come from 1.2, which had
+    no limit. It is kept and resent unchanged, but the response serialiser fails from
+    about 250 levels, which would make job detail fail for good, so a placeholder
+    naming the limit is shown in its place.
+    """
+    shown = redact_tool_credentials(tools)
+    if shown is None:
+        return None
+    for i, tool in enumerate(shown):
+        if nesting_depth(tool) > TOOLS_MAX_DEPTH:
+            kind = tool.get("type") if isinstance(tool, dict) else None
+            shown[i] = {
+                "type": kind if isinstance(kind, str) else None,
+                "omitted": (
+                    f"this declaration nests more than {TOOLS_MAX_DEPTH} levels deep; it is "
+                    "stored and sent unchanged but not shown"
+                ),
+            }
+    return shown

@@ -1,7 +1,6 @@
-"""Review round of the 1.3 fixes through the app: encoded separators in webhook URLs (N1),
-replay wording after an unknown outcome (N2), tool credentials (N3, S5), the Host check
-and the healthcheck (N4), undiscounted tiers in /savings (N5), HEAD /health, best-effort
-overdue and submit DNS timeout (N6)."""
+"""Through the app: encoded separators in webhook URLs, replay wording after an unknown
+outcome, tool credentials, the Host check and the healthcheck, undiscounted tiers in
+/savings, HEAD /health, best-effort overdue and the submit DNS timeout."""
 
 from __future__ import annotations
 
@@ -18,8 +17,8 @@ from deferred_broker.providers.base import ProviderError
 from deferred_broker.providers.fake import RUN_FOR, FakeProvider
 from deferred_broker.states import JobState
 
-KEY_A = "whsec_" + base64.b64encode(b"review-receiver-a-0123456789abcd").decode()
-KEY_B = "whsec_" + base64.b64encode(b"review-receiver-b-0123456789abcd").decode()
+KEY_A = "whsec_" + base64.b64encode(b"webhook-receiver-a-0123456789abc").decode()
+KEY_B = "whsec_" + base64.b64encode(b"webhook-receiver-b-0123456789abc").decode()
 ENDPOINTS = json.dumps({"https://hooks.example.com/a": KEY_A, "https://hooks.example.com/b": KEY_B})
 BASE = {"provider": "fake", "model": "fake-ok", "input": "hi", "tier": "soonest"}
 
@@ -42,7 +41,7 @@ async def finished_job(client, app, clock, **extra) -> str:
     return job_id
 
 
-# N1
+# Encoded separators in webhook URLs
 
 
 async def test_encoded_separators_in_a_webhook_path_are_refused_at_submit(make_settings, clock):
@@ -75,7 +74,7 @@ async def test_encoded_separators_in_a_webhook_path_are_refused_at_submit(make_s
         assert seen == [b"/a/in"]
 
 
-# N2
+# Replay wording after an unknown outcome
 
 
 class Vendor(FakeProvider):
@@ -154,13 +153,13 @@ async def test_a_replayed_key_after_a_stop_during_the_call_is_unknown(make_setti
         assert "refused" not in detail and "before the vendor accepted it" not in detail
 
 
-# N3 and S5
+# Tool credential carriers and schema key spellings
 
 
 async def test_new_credential_carriers_are_refused_and_schemas_in_camel_case_accepted(
     make_settings, clock
 ):
-    secret = "SENTINEL-review-api-0123456789"
+    secret = "SENTINEL-carrier-0123456789"
     mcp = {"type": "mcp", "server_label": "wiki", "server_url": "https://mcp.example.com/sse"}
     async with running(make_settings(), providers=fake(clock), clock=clock) as (client, _):
         for tool, path in [
@@ -190,7 +189,7 @@ async def test_new_credential_carriers_are_refused_and_schemas_in_camel_case_acc
         assert view["tools"] == [declaration]
 
 
-# N4 and N6: /health
+# /health
 
 
 async def test_health_answers_the_image_healthcheck_with_trusted_hosts_set(make_settings, clock):
@@ -217,7 +216,7 @@ async def test_head_health_has_the_get_status_and_headers_without_a_body(make_se
         assert head.headers["content-length"] == get.headers["content-length"]
 
 
-# N5
+# Undiscounted tiers in /savings
 
 
 class NoTierName(FakeProvider):
@@ -250,18 +249,23 @@ async def test_undiscounted_turns_stay_in_the_savings_totals(make_settings, cloc
         unconfirmed = {f"{row['provider']}/{row['tier']}": row for row in report["unconfirmed"]}
         assert sorted(unconfirmed) == ["fake/2h"]
         assert unconfirmed["fake/2h"]["unconfirmed_turns"] == 1
-        assert "without checking the vendor tier" in report["note"]
+        assert "confirmed from a response that names no tier" in report["note"]
 
 
 async def test_an_undiscounted_turn_shows_as_confirmed_in_job_detail(make_settings, clock):
-    vendor = NoTierName(clock, "priority")
-    async with running(make_settings(), providers={"fake": vendor}, clock=clock) as (client, app):
-        job_id = await finished_job(client, app, clock, tier="standard")
-        (turn,) = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()["turns"]
-        assert (turn["vendor_tier"], turn["billing"]) == ("priority", "confirmed")
+    # Confirmed without a vendor tier; a named tier other than the priced one is not.
+    for served, billing in ((None, "confirmed"), ("priority", "unconfirmed")):
+        vendor = NoTierName(clock, served)
+        async with running(make_settings(), providers={"fake": vendor}, clock=clock) as (
+            client,
+            app,
+        ):
+            job_id = await finished_job(client, app, clock, tier="standard")
+            (turn,) = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()["turns"]
+            assert (turn["vendor_tier"], turn["billing"]) == (served, billing)
 
 
-# N6: best effort is never overdue; DNS timeout is 503
+# Best effort is never overdue; a DNS timeout is 503
 
 
 async def test_a_best_effort_turn_is_never_overdue(make_settings, clock):

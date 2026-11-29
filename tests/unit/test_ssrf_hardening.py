@@ -1,4 +1,4 @@
-"""IPv6 site-local (F3), no cookies on callbacks (F4), bounded submit DNS (F7), new limits."""
+"""IPv6 site-local addresses, no cookies on callbacks, bounded submit DNS, new limits."""
 
 import asyncio
 import gc
@@ -28,7 +28,7 @@ def settings(**env: str) -> Settings:
     return Settings.from_env({"BROKER_API_TOKEN": TOKEN, **env})
 
 
-# F3: fec0::/10
+# fec0::/10 (site-local)
 
 
 @pytest.mark.parametrize("address", ["fec0::1", "fec0:1234::5", "feff:ffff:ffff:ffff::1"])
@@ -81,7 +81,7 @@ async def test_allow_private_also_allows_site_local():
     await validate_url("https://site.example/hook", s, resolver)
 
 
-# F4: callbacks neither store nor send cookies
+# Callbacks neither store nor send cookies
 
 
 def setting_cookie(seen: list[str | None]):
@@ -161,7 +161,7 @@ async def test_vetted_client_sends_no_cookie_on_the_next_delivery():
     await client.aclose()
 
 
-# F7: submit-time DNS is bounded
+# Submit-time DNS is bounded
 
 
 async def test_slow_lookup_ends_at_the_deadline():

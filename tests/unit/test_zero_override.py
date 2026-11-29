@@ -1,4 +1,4 @@
-"""F15: a long-context rate of "0" is a price; only a missing (null) rate falls back."""
+"""A long-context rate of "0" is a price; only a missing (null) rate falls back."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ LONG_KEYS = (
     "long_context_cached_input_usd_per_mtok",
     "long_context_output_usd_per_mtok",
 )
-# Review case: 1M input including 200k cached, 1M output.
+# A Google turn with 1M input including 200k cached, and 1M output.
 USAGE = Usage(input_tokens=M, cached_input_tokens=200_000, output_tokens=M)
 
 

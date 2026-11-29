@@ -36,8 +36,12 @@ build-backend = "hatchling.build"
 # The backend and its dependencies, pinned for every build uv runs (uv sync, uv build,
 # the Docker image). uv records them in the uv.lock manifest, so uv lock --check and
 # --locked fail when they change without a new lock. Resolved for hatchling 1.33.0 on
-# 2026-11-29; update the list together with the backend pin above.
+# 2026-11-29; update the list together with the backend pin above. editables is what
+# hatchling's editable hook asks for (editables~=0.3) when uv sync installs the
+# project. tests/unit/test_build_constraints.py checks in CI that every requirement of
+# the pinned backend, its hooks included, is in this list.
 build-constraint-dependencies = [
+    "editables==0.6",
     "hatchling==1.33.0",
     "packaging==26.4",
     "pathspec==1.1.1",

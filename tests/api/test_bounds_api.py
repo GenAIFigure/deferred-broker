@@ -1,4 +1,4 @@
-"""Response-side bounds through the app (finding F19): job detail shows a bounded slice
+"""Response-side bounds through the app: job detail shows a bounded slice
 of the history with paged endpoints for the rest, tool declarations are bounded at
 submit, an oversized vendor answer keeps the turn, and long inbound ids stay small."""
 
@@ -341,7 +341,9 @@ SECRET = "whsec_" + base64.b64encode(b"inbound-secret-bytes-0123456789").decode(
 async def test_a_long_webhook_id_is_kept_as_a_digest_and_still_deduplicated(make_settings, clock):
     settings = make_settings(OPENAI_WEBHOOK_SECRET=SECRET)
     long_id = "wh_" + "x" * 4000
-    body = json.dumps({"type": "response.completed", "data": {"id": "resp_none"}}).encode()
+    # Not a response event: a response event that matches no turn is not kept as seen,
+    # so a repeat of it is handled again instead of being a duplicate.
+    body = json.dumps({"type": "batch.completed", "data": {"id": "batch_none"}}).encode()
     stamp = int(clock())
     headers = {
         "webhook-id": long_id,

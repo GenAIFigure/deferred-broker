@@ -98,7 +98,7 @@ class ProviderError(Exception):
     ``oversized`` is true when the vendor's answer was larger than
     BROKER_VENDOR_MAX_RESPONSE_BYTES: asking again gives the same result until the
     operator raises the limit, so the poller keeps the turn instead of counting it
-    towards failing it.
+    towards failing it. ``response_limit`` is the limit that answer was read with.
     """
 
     def __init__(
@@ -109,6 +109,7 @@ class ProviderError(Exception):
         outcome_unknown: bool = False,
         vendor_id: str | None = None,
         oversized: bool = False,
+        response_limit: int | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -116,6 +117,7 @@ class ProviderError(Exception):
         self.outcome_unknown = outcome_unknown
         self.vendor_id = vendor_id
         self.oversized = oversized
+        self.response_limit = response_limit
 
 
 def handle_from_create(

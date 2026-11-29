@@ -1,4 +1,4 @@
-"""F14: OpenAI long-context rates, cache-write rates, and their effect on choice and ledger.
+"""OpenAI long-context rates, cache-write rates, and their effect on choice and ledger.
 
 Rates from the Standard pricing table at https://developers.openai.com/api/docs/pricing
 and the model pages (checked 2026-11-29): over 272K input tokens the whole request is

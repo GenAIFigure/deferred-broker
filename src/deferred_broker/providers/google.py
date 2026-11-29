@@ -40,7 +40,7 @@ import httpx
 from pydantic import SecretStr
 
 from deferred_broker.logging import get_logger, sanitise
-from deferred_broker.pricing import USAGE_PARTIAL, USAGE_UNBILLED
+from deferred_broker.pricing import USAGE_PARTIAL, USAGE_UNBILLED, USAGE_UNCOUNTED
 from deferred_broker.providers import http
 from deferred_broker.providers.base import (
     ProviderError,
@@ -142,12 +142,26 @@ class AdcToken:
             return str(token)
 
 
+# Usage counts without which a turn's usage is unknown; see parse_usage.
+REQUIRED_USAGE_KEYS = ("total_input_tokens", "total_output_tokens")
+
+
 def _int(value: Any) -> int:
     return value if isinstance(value, int) else 0
 
 
 def parse_usage(raw: Any) -> Usage | None:
+    """The usage object as Usage, or None when it is absent or lacks a required count.
+
+    ``total_input_tokens`` and ``total_output_tokens`` are required: a missing one is
+    an unknown count, not zero, so the turn has no usage (unpriced, and the resume
+    check falls back to the previous turn's max_output_tokens). Unverified: a missing
+    cached, thought or tool-use count is zero; the documented samples leave these
+    counts out when nothing was spent on them.
+    """
     if not isinstance(raw, dict):
+        return None
+    if not all(isinstance(raw.get(k), int) for k in REQUIRED_USAGE_KEYS):
         return None
     # Unverified: total_cached_tokens is a subset of total_input_tokens.
     return Usage(
@@ -213,14 +227,18 @@ def parse_interaction(data: dict[str, Any]) -> TurnStatus:
     # read as a single failed call (unbilled); with such steps some billed work ran
     # before the failure and its amount is unknown (partial).
     basis: str | None = None
+    usage = parse_usage(data.get("usage"))
     if state is JobState.FAILED:
         basis = USAGE_PARTIAL if worked else USAGE_UNBILLED
+    elif usage is None and isinstance(data.get("usage"), dict):
+        # A usage object without a required count: billed work of unknown size.
+        basis = USAGE_UNCOUNTED
     tier = data.get("service_tier")
     return TurnStatus(
         state=state,
         vendor_status=status,
         output_text="".join(texts) if texts else None,
-        usage=parse_usage(data.get("usage")),
+        usage=usage,
         error=sanitise(_error_text(data)),
         tool_calls=tuple(calls),
         continuation_token=str(token) if token else None,

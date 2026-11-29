@@ -2,6 +2,10 @@
 
 Off unless ``BROKER_RETENTION_DAYS`` is set. The savings ledger is never purged, so
 ``GET /savings`` gives the same answer before and after a purge.
+
+``Checkpointer`` runs whether retention is on or not: a purge and the version 7 sweep of
+stored tool credentials both leave a pending checkpoint, and the erased content stays in
+the database files until a checkpoint succeeds.
 """
 
 from __future__ import annotations
@@ -21,6 +25,8 @@ DAY_SECONDS = 86400.0
 FIRST_RUN_DELAY_SECONDS = 30.0
 # Pause between batches, so requests and the poller run in between.
 BATCH_PAUSE_SECONDS = 0.05
+# How often a pending checkpoint is tried again while another connection blocks it.
+CHECKPOINT_RETRY_SECONDS = 30.0
 
 
 class Retention:
@@ -116,3 +122,47 @@ class Retention:
             except Exception:
                 log.exception("retention purge error")
             await asyncio.sleep(self._settings.purge_interval_seconds)
+
+
+class Checkpointer:
+    """Truncates the WAL while a pending checkpoint is recorded, independent of retention.
+
+    A retention batch that deleted rows and a version 7 sweep that rewrote tool
+    declarations each commit a pending row with their writes. Until
+    ``wal_checkpoint(TRUNCATE)`` succeeds, the old content can remain in the main file
+    and in older -wal frames. Retention only checkpoints while it runs, and the startup
+    sweep only when it rewrote rows, so a blocked or interrupted checkpoint was left
+    behind when retention is off or the next start had nothing to rewrite. The broker
+    calls ``service`` once at startup and ``run`` keeps trying every
+    ``CHECKPOINT_RETRY_SECONDS`` until it succeeds. Each attempt is synchronous on the
+    event loop and gives up at once when another connection blocks it
+    (``Store.checkpoint_truncate``); with nothing pending it is one small read.
+    """
+
+    def __init__(self, store: Store, *, interval: float | None = None) -> None:
+        self._store = store
+        # Read when built, so a test can shorten the module constant.
+        self._interval = CHECKPOINT_RETRY_SECONDS if interval is None else interval
+
+    def service(self) -> bool:
+        """One checkpoint if one is pending; True when nothing is pending afterwards."""
+        if not self._store.checkpoint_pending():
+            return True
+        busy, frames, checkpointed = self._store.checkpoint_truncate()
+        if busy:
+            log.warning(
+                "pending checkpoint blocked by another database connection; purged or "
+                "redacted content may remain in the database files until a later attempt",
+                extra={"wal_frames": frames, "checkpointed_frames": checkpointed},
+            )
+            return False
+        log.info("pending checkpoint done", extra={"wal_frames": frames})
+        return True
+
+    async def run(self) -> None:
+        while True:
+            await asyncio.sleep(self._interval)
+            try:
+                self.service()
+            except Exception:
+                log.exception("checkpoint error")
