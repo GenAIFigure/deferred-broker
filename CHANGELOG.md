@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 No changes yet.
 
-## [1.3.0] - unreleased
+## [1.3.0] - 2026-11-29
 
 First public release. deferred-broker is a small HTTP service that sends LLM work to the discounted deferred tiers of OpenAI (Responses API background requests with a `2h` or `8h` completion window) and Google (Interactions API with the Deferred tier), picks the cheapest tier that still meets a deadline, polls the vendor until each turn is done, and reports list-price savings from the usage the vendor returns. One container, SQLite, MIT licence.
 
