@@ -1,0 +1,153 @@
+name: release
+
+# Runs when a version tag such as v1.3.0 is pushed. The tag and the GitHub release are
+# created by the maintainer. This workflow builds and tests the tagged commit and runs
+# the dependency audit and the image scan on it. Only when all of them pass does it sign
+# a build provenance attestation and attach the sdist and the wheel to that release
+# (it creates the release with the CHANGELOG section as notes when it does not exist).
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.0"
+          require-checksums: "true"
+          python-version: "3.12"
+      - name: Tag matches the package version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(uv run --locked python -c 'import deferred_broker; print(deferred_broker.__version__)')"
+          test "v$version" = "$TAG" || { echo "tag $TAG does not match version $version"; exit 1; }
+      - run: uv lock --check
+      - run: uv sync --locked
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked mypy src
+      - run: uv run --locked pytest -q
+      # The backend is the one pinned in [build-system], with its dependencies pinned in
+      # [tool.uv] build-constraint-dependencies.
+      - run: uv build --out-dir dist
+      - run: ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The same dependency audit and image scan as ci.yml, run here for the tagged commit:
+  # the publish job needs both, so a release is never published while either fails.
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.0"
+          require-checksums: "true"
+          python-version: "3.12"
+      - name: Export the locked dependencies
+        run: >-
+          uv export --locked --all-extras --all-groups --no-emit-project
+          --format requirements.txt --output-file "$RUNNER_TEMP/requirements.txt"
+      - name: pip-audit
+        run: >-
+          uvx --from pip-audit==2.10.1 pip-audit --strict --disable-pip --require-hashes
+          --requirement "$RUNNER_TEMP/requirements.txt"
+
+  image-scan:
+    name: image scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --tag deferred-broker:release .
+      - name: Image scan
+        run: >-
+          docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock
+          ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+          image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+          deferred-broker:release
+
+  provenance:
+    name: build provenance
+    needs: [build, audit, image-scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Sign the attestation with the workflow's OIDC token and store it on GitHub.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  publish:
+    name: attach to the GitHub release
+    needs: [build, provenance, audit, image-scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Protection rules (an approval before the upload, tag rules) are set on this environment in
+    # the repository settings.
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { keep = 1; next }
+            keep && /^## \[/ { exit }
+            keep { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md"
+      # Never replaces an asset: an upload of a name that is already attached fails, so
+      # a rerun cannot swap the files of a published release.
+      - name: Attach sdist and wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi

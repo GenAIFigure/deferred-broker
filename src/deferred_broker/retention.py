@@ -3,9 +3,9 @@
 Off unless ``BROKER_RETENTION_DAYS`` is set. The savings ledger is never purged, so
 ``GET /savings`` gives the same answer before and after a purge.
 
-``Checkpointer`` runs whether retention is on or not: a purge and the version 7 sweep of
-stored tool credentials both leave a pending checkpoint, and the erased content stays in
-the database files until a checkpoint succeeds.
+``Checkpointer`` runs whether retention is on or not: a purge leaves a pending
+checkpoint, and the erased content stays in the database files until a checkpoint
+succeeds, also after a restart with retention turned off.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from deferred_broker.store import Store
 log = get_logger(__name__)
 
 DAY_SECONDS = 86400.0
-# The first purge waits a little, so it does not compete with the startup sweeps.
+# The first purge waits a little, so it does not compete with the startup recovery.
 FIRST_RUN_DELAY_SECONDS = 30.0
 # Pause between batches, so requests and the poller run in between.
 BATCH_PAUSE_SECONDS = 0.05
@@ -127,12 +127,10 @@ class Retention:
 class Checkpointer:
     """Truncates the WAL while a pending checkpoint is recorded, independent of retention.
 
-    A retention batch that deleted rows and a version 7 sweep that rewrote tool
-    declarations each commit a pending row with their writes. Until
+    A retention batch that deleted rows commits a pending row with its deletes. Until
     ``wal_checkpoint(TRUNCATE)`` succeeds, the old content can remain in the main file
-    and in older -wal frames. Retention only checkpoints while it runs, and the startup
-    sweep only when it rewrote rows, so a blocked or interrupted checkpoint was left
-    behind when retention is off or the next start had nothing to rewrite. The broker
+    and in older -wal frames. Retention only checkpoints while it runs, so a blocked or
+    interrupted checkpoint would be left behind once retention is off. The broker
     calls ``service`` once at startup and ``run`` keeps trying every
     ``CHECKPOINT_RETRY_SECONDS`` until it succeeds. Each attempt is synchronous on the
     event loop and gives up at once when another connection blocks it
@@ -151,8 +149,8 @@ class Checkpointer:
         busy, frames, checkpointed = self._store.checkpoint_truncate()
         if busy:
             log.warning(
-                "pending checkpoint blocked by another database connection; purged or "
-                "redacted content may remain in the database files until a later attempt",
+                "pending checkpoint blocked by another database connection; purged "
+                "content may remain in the database files until a later attempt",
                 extra={"wal_frames": frames, "checkpointed_frames": checkpointed},
             )
             return False

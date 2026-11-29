@@ -4,13 +4,20 @@ on:
   push:
   pull_request:
 
-# Actions pinned by full commit SHA (read from the GitHub API on 2026-11-29).
+# Every action is pinned by full commit SHA, with its tag in the comment. Tags were read
+# from the GitHub API on 2026-11-29 (annotated tags dereferenced to their commit).
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  lint:
+    name: lint, format, types, lock
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,24 +29,112 @@ jobs:
           version: "0.13.0"
           require-checksums: "true"
           python-version: "3.12"
-      # --locked fails when uv.lock is out of date with pyproject.toml (dependencies and
-      # the build constraints), on the sync and on every later step.
+      # Fails when uv.lock is out of date with pyproject.toml (dependencies and the build
+      # constraints). --locked on every later step fails the same way.
+      - run: uv lock --check
       - run: uv sync --locked
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked mypy src
+
+  test:
+    name: tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.0"
+          require-checksums: "true"
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
       - run: uv run --locked pytest -q
       # Installs exactly the build constraints next to the project and checks that every
       # requirement of the pinned backend, its editable hook included, is one of them.
       - name: Build backend requirements are pinned
+        if: matrix.python == '3.12'
         run: |
           uv run --locked python -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["tool"]["uv"]["build-constraint-dependencies"]))' > "$RUNNER_TEMP/build-constraints.txt"
           BROKER_CHECK_BUILD_BACKEND=1 uv run --locked --with-requirements "$RUNNER_TEMP/build-constraints.txt" pytest -q tests/unit/test_build_constraints.py
 
-  docker:
+  audit:
+    name: dependency audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.0"
+          require-checksums: "true"
+          python-version: "3.12"
+      # Audits exactly the locked versions (every extra and group, with hashes) against
+      # the PyPI advisory database. pip-audit is pinned; --disable-pip reads the hashed
+      # requirements without resolving them again.
+      - name: Export the locked dependencies
+        run: >-
+          uv export --locked --all-extras --all-groups --no-emit-project
+          --format requirements.txt --output-file "$RUNNER_TEMP/requirements.txt"
+      - name: pip-audit
+        run: >-
+          uvx --from pip-audit==2.10.1 pip-audit --strict --disable-pip --require-hashes
+          --requirement "$RUNNER_TEMP/requirements.txt"
+
+  docker:
+    name: container build, smoke test and image scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: docker build --tag deferred-broker:ci .
+      # Starts the image as compose does (read-only root, no capabilities) with the fake
+      # provider, waits for /health and runs one fake job to its end.
+      - name: Smoke test
+        run: |
+          token="$(openssl rand -hex 32)"
+          docker run --detach --name broker --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true --env BROKER_API_TOKEN="$token" \
+            --env BROKER_FAKE_SPEED=600 --publish 127.0.0.1:8080:8080 deferred-broker:ci
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/health && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/health
+          job="$(curl -fsS -X POST http://127.0.0.1:8080/jobs \
+            -H "Authorization: Bearer $token" -H 'content-type: application/json' \
+            -d '{"provider": "fake", "model": "fake-ok", "input": "hello", "tier": "2h"}' \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')"
+          for _ in $(seq 1 60); do
+            state="$(curl -fsS "http://127.0.0.1:8080/jobs/$job" -H "Authorization: Bearer $token" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"])')"
+            [ "$state" = completed ] && break
+            sleep 1
+          done
+          echo "job $job: $state"
+          test "$state" = completed
+          docker exec broker id -u | grep -qx 10001
+      - name: Container logs
+        if: always()
+        run: docker logs broker || true
+      # Fails on fixable high and critical vulnerabilities in the image (OS packages and
+      # Python packages). Trivy runs from its release image pinned by digest (the same
+      # index digest on ghcr.io and Docker Hub, read on 2026-11-29); v0.76.2 is outside
+      # every published advisory of aquasecurity/trivy. The vulnerability database is
+      # downloaded at run time.
+      - name: Image scan
+        run: >-
+          docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock
+          ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+          image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+          deferred-broker:ci

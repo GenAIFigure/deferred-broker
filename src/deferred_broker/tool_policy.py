@@ -4,7 +4,7 @@ A caller's tool declarations are stored with the job and returned in job detail
 to every holder of the broker token, so a credential inside one (an MCP
 ``authorization`` value, authentication ``headers``, a key in a server URL)
 would be stored and shown in plaintext. The broker refuses such declarations at
-submit and never returns such fields from rows stored by older versions.
+submit, and job detail applies the same rules again to what it shows.
 
 Shapes the adapters pass through (``providers/openai.py``, ``providers/google.py``):
 OpenAI Responses tools such as ``function`` and the remote ``mcp`` tool
@@ -75,14 +75,6 @@ although not a credential: a URL path segment, query value or fragment value of 
 or more random-looking characters, such as a 32-character hex id or MD5 (use the
 hyphenated UUID form), an uppercase hex digest, a hex digest as a query value, an
 IPFS CID, or a base64 value.
-
-Rows stored before the submit check are scrubbed at startup with the precise rules
-only (``opaque=False``): credential names, userinfo, credential-named parameters,
-known formats, JWTs and ``Bearer`` values. The opaque rule can be wrong, and a
-rewrite of a stored row is permanent and blocks continuation of that job, so it
-never rewrites one. Job detail applies the full rule set to what it shows, so a
-legacy URL that only the opaque rule flags is shown with ``REDACTED`` while the
-stored declaration is kept and resent unchanged.
 
 Declarations are also bounded in size and nesting (``check_tool_bounds``): they are
 stored, resent on every turn and returned in job detail, and a declaration nested a
@@ -229,7 +221,8 @@ REDACTED = "REDACTED"
 _MAX_REPORTED = 5
 # Nesting levels of one tool declaration, the tool object being level 1, and of
 # vendor_options. A strict OpenAI function schema may nest 10 schema levels, about 25
-# JSON levels with its wrapper, so 64 leaves room; 1.2 failed from about 300 levels.
+# JSON levels with its wrapper, so 64 leaves room; a declaration without a limit
+# could no longer be serialised from about 300 levels.
 TOOLS_MAX_DEPTH = 64
 # All tool declarations of a job as compact JSON (UTF-8). They are resent on every turn.
 TOOLS_MAX_BYTES = 256 * 1024
@@ -346,34 +339,34 @@ def _params(text: str) -> list[tuple[str, str, str]]:
     return pairs
 
 
-def _secret_segment(segment: str, *, opaque: bool) -> bool:
+def _secret_segment(segment: str) -> bool:
     """A secret-like path segment (raw, as split on ``/``), percent-decoded first."""
     decoded = unquote(segment)
-    if opaque and _DIGEST_SEGMENT.fullmatch(decoded):
+    if _DIGEST_SEGMENT.fullmatch(decoded):
         # A commit or content hash. All hex digits, so no known format either.
         return False
-    return secret_like(decoded, opaque=opaque)
+    return secret_like(decoded, opaque=True)
 
 
-def _url_has_credentials(value: str, *, opaque: bool = True) -> bool:
+def _url_has_credentials(value: str) -> bool:
     """True for a URL with userinfo, a credential-named parameter or a secret-like part.
 
     Secret-like parts are path segments, query and fragment names and values, each
-    percent-decoded. Without ``opaque`` only known formats count as secret-like (the
-    precise rules). A URL that does not parse counts as carrying one when it has an
-    ``@`` or a ``?`` or anything secret-like, so a malformed value cannot slip past.
+    percent-decoded, with the opaque rule. A URL that does not parse counts as carrying
+    one when it has an ``@`` or a ``?`` or anything secret-like, so a malformed value
+    cannot slip past.
     """
     try:
         parts = urlsplit(value.strip())
     except ValueError:
-        return "@" in value or "?" in value or secret_like(unquote(value), opaque=opaque)
+        return "@" in value or "?" in value or secret_like(unquote(value), opaque=True)
     params = _params(parts.query) + _params(parts.fragment)
     # An empty or already redacted value carries nothing.
     return (
         "@" in parts.netloc
         or any(_credential_param(k) and v not in ("", REDACTED) for _, k, v in params)
-        or any(secret_like(k, opaque=opaque) or secret_like(v, opaque=opaque) for _, k, v in params)
-        or any(_secret_segment(seg, opaque=opaque) for seg in parts.path.split("/"))
+        or any(secret_like(k, opaque=True) or secret_like(v, opaque=True) for _, k, v in params)
+        or any(_secret_segment(seg) for seg in parts.path.split("/"))
     )
 
 
@@ -429,7 +422,7 @@ def _token_value(value: Any) -> bool:
     return isinstance(value, str) and secret_like(value)
 
 
-def _url_value(name: str, value: Any, *, opaque: bool = True) -> bool:
+def _url_value(name: str, value: Any) -> bool:
     """A string that is (or, under a URL-named key, is meant as) a URL with a credential.
 
     Under a URL-named key every value is checked, so a malformed one cannot slip past.
@@ -441,20 +434,16 @@ def _url_value(name: str, value: Any, *, opaque: bool = True) -> bool:
         return False
     if not (name and _url_key(name)) and _ABSOLUTE_URL.fullmatch(value.strip()) is None:
         return False
-    return _url_has_credentials(value, opaque=opaque)
+    return _url_has_credentials(value)
 
 
-def credential_paths(tools: list[Any] | None, *, opaque: bool = True) -> list[str]:
-    """Paths such as ``tools[0].authorization`` of fields that carry a credential.
-
-    ``opaque=False`` applies the precise rules only: the opaque URL rule is left out
-    (see the module docstring).
-    """
+def credential_paths(tools: list[Any] | None) -> list[str]:
+    """Paths such as ``tools[0].authorization`` of fields that carry a credential."""
     return [
         path
         for path, name, container, _, value in _walk(tools or [])
         if (_credential_field(name, container) and not _empty(value))
-        or _url_value(name, value, opaque=opaque)
+        or _url_value(name, value)
         or _bearer_value(value)
         or _token_value(value)
     ]
@@ -524,7 +513,7 @@ def check_tools(tools: list[Any] | None) -> str | None:
     )
 
 
-def _redact_url(value: str, *, opaque: bool = True) -> str:
+def _redact_url(value: str) -> str:
     try:
         parts = urlsplit(value.strip())
     except ValueError:
@@ -536,14 +525,14 @@ def _redact_url(value: str, *, opaque: bool = True) -> str:
         pieces = []
         for piece, name, param in _params(text):
             if "=" not in piece:
-                pieces.append(REDACTED if secret_like(name, opaque=opaque) else piece)
+                pieces.append(REDACTED if secret_like(name, opaque=True) else piece)
                 continue
             raw_name, _, raw_value = piece.partition("=")
-            if secret_like(name, opaque=opaque):
+            if secret_like(name, opaque=True):
                 raw_name = REDACTED
             if (
                 (_credential_param(name) and param not in ("", REDACTED))
-                or secret_like(param, opaque=opaque)
+                or secret_like(param, opaque=True)
                 or secret_like(name)
             ):
                 raw_value = REDACTED
@@ -551,9 +540,7 @@ def _redact_url(value: str, *, opaque: bool = True) -> str:
         return "&".join(pieces)
 
     netloc = parts.netloc.rsplit("@", 1)[-1]
-    path = "/".join(
-        REDACTED if _secret_segment(seg, opaque=opaque) else seg for seg in parts.path.split("/")
-    )
+    path = "/".join(REDACTED if _secret_segment(seg) else seg for seg in parts.path.split("/"))
     url = urlunsplit((parts.scheme, netloc, path, scrub(parts.query), scrub(parts.fragment)))
     # A known format elsewhere (a host name label, for example) is cut out as well.
     return _KNOWN_TOKEN.sub(REDACTED, url)
@@ -563,7 +550,7 @@ def _copy(value: Any) -> Any:
     """A deep copy of JSON-shaped data, iterative so any stored depth can be copied.
 
     copy.deepcopy recurses about three frames per level and fails from about 330
-    levels; tool declarations stored by 1.2 had no depth limit.
+    levels; job detail copies what is stored, whatever depth it has.
     """
     if not isinstance(value, dict | list):
         return value
@@ -584,15 +571,14 @@ def _copy(value: Any) -> Any:
     return root
 
 
-def redact_tool_credentials(tools: list[Any] | None, *, opaque: bool = True) -> list[Any] | None:
+def redact_tool_credentials(tools: list[Any] | None) -> list[Any] | None:
     """A copy of ``tools`` without credential fields; the input is not changed.
 
     Credential-named fields are removed, credentials in URL fields (userinfo,
     parameters, secret-like path segments), ``Bearer ...`` values and well-known
     credential formats in other strings are replaced by ``REDACTED``. Schema fields
-    stay as they are. For job detail (full rules), and with ``opaque=False`` for
-    scrubbing rows stored before the submit check (precise rules only, see the
-    module docstring). Iterative throughout, so a declaration of any depth is handled.
+    stay as they are. The full rule set applies, as at submit. Iterative throughout,
+    so a declaration of any depth is handled.
     """
     if tools is None:
         return None
@@ -603,8 +589,8 @@ def redact_tool_credentials(tools: list[Any] | None, *, opaque: bool = True) -> 
     for _, name, container, slot, value in _walk(result):
         if _credential_field(name, container) and isinstance(container, dict):
             removals.append((container, slot))
-        elif _url_value(name, value, opaque=opaque):
-            replacements.append((container, slot, _redact_url(value, opaque=opaque)))
+        elif _url_value(name, value):
+            replacements.append((container, slot, _redact_url(value)))
         elif _bearer_value(value):
             replacements.append((container, slot, REDACTED))
         elif _token_value(value):
@@ -619,14 +605,13 @@ def redact_tool_credentials(tools: list[Any] | None, *, opaque: bool = True) -> 
 def tools_for_view(tools: list[Any] | None) -> list[Any] | None:
     """Tool declarations as job detail shows them: redacted, and bounded in depth.
 
-    The full rule set applies, opaque URL parts included, to what is shown only: a
-    legacy declaration that the startup scrub kept because only the opaque rule flags
-    it is shown with ``REDACTED`` and still stored and resent unchanged.
-
-    A declaration nested deeper than TOOLS_MAX_DEPTH can only come from 1.2, which had
-    no limit. It is kept and resent unchanged, but the response serialiser fails from
-    about 250 levels, which would make job detail fail for good, so a placeholder
-    naming the limit is shown in its place.
+    Submit refuses what these rules find (``check_tools``) and declarations deeper
+    than TOOLS_MAX_DEPTH (``check_tool_bounds``), so for a stored row they change
+    nothing; they apply again to what is shown so that job detail never returns a
+    credential or fails, whatever a row holds. The full rule set applies, opaque URL
+    parts included, to what is shown only: the stored declaration is not changed. A
+    declaration nested deeper than TOOLS_MAX_DEPTH, which the response serialiser
+    cannot write from about 250 levels, is shown as a placeholder naming the limit.
     """
     shown = redact_tool_credentials(tools)
     if shown is None:

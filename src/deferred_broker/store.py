@@ -1,4 +1,5 @@
-"""SQLite persistence: schema, versioned migrations and repository functions.
+"""SQLite persistence: the schema, the check that refuses a database this release does
+not open, and the repository functions.
 
 All times are stored as Unix seconds (REAL, UTC). No secret is ever written here.
 """
@@ -16,11 +17,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from deferred_broker.logging import get_logger
 from deferred_broker.pricing import (
     CONFIRMED,
-    LEGACY,
     UNBILLED,
     USAGE_UNCOUNTED,
+    Charge,
     Cost,
     PriceTable,
     charge,
@@ -34,12 +36,19 @@ from deferred_broker.states import (
     can_transition,
     transition,
 )
-from deferred_broker.tool_policy import credential_paths, redact_tool_credentials
 
-MIGRATIONS: list[str] = [
-    # Version 1
-    """
-    CREATE TABLE jobs (
+log = get_logger(__name__)
+
+# The schema version of this release. An empty database gets SCHEMA, recorded as this
+# version; a database at this version opens; any other database is refused unchanged
+# (check_database). Builds before this release are pre-release and are not upgraded.
+SCHEMA_VERSION = 10
+
+# Created in one transaction on an empty database, in this order. Column order is the
+# order the row mappers and INSERT ... VALUES statements rely on.
+SCHEMA: tuple[str, ...] = (
+    "CREATE TABLE schema_version (version INTEGER)",
+    """CREATE TABLE jobs (
         id TEXT PRIMARY KEY,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -57,9 +66,15 @@ MIGRATIONS: list[str] = [
         decision_reason TEXT NOT NULL,
         estimate TEXT NOT NULL,
         continuation_id TEXT,
-        last_error TEXT
-    );
-    CREATE TABLE turns (
+        last_error TEXT,
+        idempotency_key TEXT,
+        tools TEXT,
+        vendor_options TEXT,
+        ledger_counted INTEGER NOT NULL DEFAULT 0,
+        tools_redacted INTEGER NOT NULL CHECK (tools_redacted IN (0, 1)),
+        webhook_endpoint TEXT
+    )""",
+    """CREATE TABLE turns (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         job_id TEXT NOT NULL REFERENCES jobs(id),
         seq INTEGER NOT NULL,
@@ -78,11 +93,37 @@ MIGRATIONS: list[str] = [
         poll_attempts INTEGER NOT NULL DEFAULT 0,
         overdue INTEGER NOT NULL DEFAULT 0,
         updated_at REAL NOT NULL,
-        UNIQUE (job_id, seq)
-    );
-    CREATE INDEX turns_due ON turns (state, next_poll_at);
-    CREATE INDEX turns_vendor ON turns (vendor_id);
-    CREATE TABLE deliveries (
+        max_output_tokens INTEGER,
+        fetch_failures INTEGER NOT NULL DEFAULT 0,
+        not_found_streak INTEGER NOT NULL DEFAULT 0,
+        ledgered INTEGER NOT NULL DEFAULT 0,
+        idempotency_key TEXT,
+        after_seq INTEGER,
+        request_hash TEXT,
+        vendor_tier TEXT,
+        usage_basis TEXT,
+        refusal TEXT,
+        poll_requested_at REAL,
+        ledger_billing TEXT,
+        ledger_standard_usd TEXT,
+        ledger_tier_usd TEXT,
+        ledger_cost_note TEXT,
+        oversize_count INTEGER NOT NULL DEFAULT 0
+            CHECK (oversize_count >= 0 AND (oversize_count = 0) = (oversize_limit IS NULL)),
+        oversize_limit INTEGER CHECK (oversize_limit > 0),
+        oversize_stopped INTEGER NOT NULL DEFAULT 0
+            CHECK (oversize_stopped IN (0, 1) AND (oversize_stopped = 0 OR oversize_count > 0)),
+        create_outcome TEXT CHECK (
+            create_outcome IS NULL
+            OR (create_outcome IN ('refused', 'not_sent') AND vendor_id IS NULL)
+        ),
+        UNIQUE (job_id, seq),
+        CHECK ((ledgered = 1 AND ledger_billing IS NOT NULL)
+            OR (ledgered = 0 AND ledger_billing IS NULL))
+    )""",
+    "CREATE INDEX turns_due ON turns (state, next_poll_at)",
+    "CREATE INDEX turns_vendor ON turns (vendor_id)",
+    """CREATE TABLE deliveries (
         id TEXT PRIMARY KEY,
         job_id TEXT NOT NULL REFERENCES jobs(id),
         event_type TEXT NOT NULL,
@@ -94,31 +135,17 @@ MIGRATIONS: list[str] = [
         last_status INTEGER,
         last_error TEXT,
         delivered_at REAL
-    );
-    CREATE INDEX deliveries_due ON deliveries (state, next_attempt_at);
-    """,
-    # Version 2: per-turn output limit, fetch failure counters, idempotency keys.
-    """
-    ALTER TABLE turns ADD COLUMN max_output_tokens INTEGER;
-    ALTER TABLE turns ADD COLUMN fetch_failures INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE turns ADD COLUMN not_found_streak INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE jobs ADD COLUMN idempotency_key TEXT;
-    CREATE UNIQUE INDEX jobs_idempotency_key ON jobs (idempotency_key);
-    """,
-    # Version 3: tools and vendor options per job (JSON text), indexes for GET /jobs,
-    # the deliveries of one job and /savings.
-    """
-    ALTER TABLE jobs ADD COLUMN tools TEXT;
-    ALTER TABLE jobs ADD COLUMN vendor_options TEXT;
-    CREATE INDEX jobs_created ON jobs (created_at, id);
-    CREATE INDEX jobs_state_created ON jobs (state, created_at);
-    CREATE INDEX deliveries_job ON deliveries (job_id);
-    CREATE INDEX turns_finished ON turns (finished_at);
-    """,
-    # Version 4: savings ledger, so /savings survives the retention purge. One row per
-    # UTC day, provider, tier and model; money as exact Decimal strings.
-    """
-    CREATE TABLE savings_ledger (
+    )""",
+    "CREATE INDEX deliveries_due ON deliveries (state, next_attempt_at)",
+    "CREATE UNIQUE INDEX jobs_idempotency_key ON jobs (idempotency_key)",
+    # GET /jobs, the deliveries of one job and /savings.
+    "CREATE INDEX jobs_created ON jobs (created_at, id)",
+    "CREATE INDEX jobs_state_created ON jobs (state, created_at)",
+    "CREATE INDEX deliveries_job ON deliveries (job_id)",
+    "CREATE INDEX turns_finished ON turns (finished_at)",
+    # The savings ledger, so /savings survives the retention purge: one row per UTC day,
+    # provider, tier and model; money as exact Decimal strings.
+    """CREATE TABLE savings_ledger (
         day TEXT NOT NULL,
         provider TEXT NOT NULL,
         tier TEXT NOT NULL,
@@ -133,91 +160,252 @@ MIGRATIONS: list[str] = [
         tool_use_tokens INTEGER NOT NULL DEFAULT 0,
         standard_usd TEXT NOT NULL DEFAULT '0',
         actual_usd TEXT NOT NULL DEFAULT '0',
+        unconfirmed_turns INTEGER NOT NULL DEFAULT 0,
+        unbilled_turns INTEGER NOT NULL DEFAULT 0,
+        unconfirmed_standard_usd TEXT NOT NULL DEFAULT '0',
+        unconfirmed_actual_usd TEXT NOT NULL DEFAULT '0',
+        unknown_amount_turns INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (day, provider, tier, model)
-    );
-    ALTER TABLE turns ADD COLUMN ledgered INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE jobs ADD COLUMN ledger_counted INTEGER NOT NULL DEFAULT 0;
-    CREATE INDEX jobs_purge ON jobs (state, updated_at);
-    CREATE INDEX turns_unledgered ON turns (finished_at) WHERE ledgered = 0;
-    """,
-    # Version 5: continuation reservations (the caller's Idempotency-Key, the turn the
-    # caller continued after, a digest of the request), verified inbound webhook ids,
-    # and a pending WAL checkpoint after a purge. Turns written before this version
-    # were each inserted right after the then latest turn, so their predecessor is
-    # seq - 1. No statement may contain a semicolon: migrate() splits on it.
-    """
-    ALTER TABLE turns ADD COLUMN idempotency_key TEXT;
-    ALTER TABLE turns ADD COLUMN after_seq INTEGER;
-    ALTER TABLE turns ADD COLUMN request_hash TEXT;
-    UPDATE turns SET after_seq = seq - 1 WHERE seq > 1;
-    CREATE UNIQUE INDEX turns_idempotency_key ON turns (job_id, idempotency_key)
-        WHERE idempotency_key IS NOT NULL;
-    CREATE TABLE inbound_deliveries (
+    )""",
+    "CREATE INDEX jobs_purge ON jobs (state, updated_at)",
+    "CREATE INDEX turns_unledgered ON turns (finished_at) WHERE ledgered = 0",
+    # A follow-up's reservation is unique per job; any number of turns have none.
+    """CREATE UNIQUE INDEX turns_idempotency_key ON turns (job_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL""",
+    # Verified inbound webhook ids, and a pending WAL checkpoint after a purge.
+    """CREATE TABLE inbound_deliveries (
         source TEXT NOT NULL,
         webhook_id TEXT NOT NULL,
         expires_at REAL NOT NULL,
         PRIMARY KEY (source, webhook_id)
-    );
-    CREATE INDEX inbound_deliveries_expiry ON inbound_deliveries (expires_at);
-    CREATE TABLE pending_checkpoint (
+    )""",
+    "CREATE INDEX inbound_deliveries_expiry ON inbound_deliveries (expires_at)",
+    """CREATE TABLE pending_checkpoint (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         jobs INTEGER NOT NULL
-    );
-    """,
-    # Version 6: vendor tier and usage provenance per turn, the refusal text, and
-    # separate ledger counts for turns whose usage is not confirmed. Only columns are
-    # added: ledger rows written before this version keep every value, and turns from
-    # before it have a NULL usage_basis, which the ledger counts as 1.2 did (LEGACY in
-    # pricing.billing_class). No statement may contain a semicolon: migrate() splits.
+    )""",
+    # An inbound poll request that no fetch has answered yet, kept with its turn.
+    """CREATE INDEX turns_poll_requested ON turns (poll_requested_at)
+        WHERE poll_requested_at IS NOT NULL""",
+    # A continuation's two lookups, so their cost does not grow with the attempts on
+    # record: the newest turn the vendor accepted, and an attempt after it whose create
+    # may have started (no vendor id, and not recorded as having started nothing).
+    "CREATE INDEX turns_accepted ON turns (job_id, seq) WHERE vendor_id IS NOT NULL",
+    """CREATE INDEX turns_unknown_create ON turns (job_id, seq)
+        WHERE vendor_id IS NULL AND create_outcome IS NULL""",
+    # Turns no longer polled for oversized answers, read at startup.
+    "CREATE INDEX turns_oversize_stopped ON turns (id) WHERE oversize_stopped = 1",
+)
+
+_FRESH = "Start with a fresh database (a new BROKER_DB_PATH or an empty volume)."
+
+
+class UnsupportedDatabase(RuntimeError):
+    """The database at the configured path is not one this release opens.
+
+    Raised before anything is written to it: the file is left as it was.
     """
-    ALTER TABLE turns ADD COLUMN vendor_tier TEXT;
-    ALTER TABLE turns ADD COLUMN usage_basis TEXT;
-    ALTER TABLE turns ADD COLUMN refusal TEXT;
-    ALTER TABLE savings_ledger ADD COLUMN unconfirmed_turns INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE savings_ledger ADD COLUMN unbilled_turns INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE savings_ledger ADD COLUMN unconfirmed_standard_usd TEXT NOT NULL DEFAULT '0';
-    ALTER TABLE savings_ledger ADD COLUMN unconfirmed_actual_usd TEXT NOT NULL DEFAULT '0';
-    """,
-    # Version 7: tool declarations stored before 1.3 may carry credentials (an MCP
-    # authorization value, headers, a key in a URL). tools_redacted is NULL for a row
-    # not checked yet, 0 for a checked row and 1 for a row whose credentials were
-    # removed. SQL cannot apply the redaction rules, so Store.redact_stored_tools()
-    # rewrites the NULL rows at startup, restart-idempotent like the version 4 ledger
-    # backfill. Rows without tools need no check. No statement may contain a semicolon.
-    """
-    ALTER TABLE jobs ADD COLUMN tools_redacted INTEGER;
-    UPDATE jobs SET tools_redacted = 0 WHERE tools IS NULL
-    """,
-    # Version 8: an inbound poll request that no fetch has answered yet, kept with its
-    # turn. Before, it lived in process memory only: a cancel that ended after the event
-    # pushed the poll back, and a restart before the next scan lost the request while the
-    # event's webhook-id stayed on record, so the vendor's retry was a duplicate. NULL
-    # means no request is open. No statement may contain a semicolon: migrate() splits.
-    """
-    ALTER TABLE turns ADD COLUMN poll_requested_at REAL;
-    CREATE INDEX turns_poll_requested ON turns (poll_requested_at)
-        WHERE poll_requested_at IS NOT NULL
-    """,
-    # Version 9: the webhook registration each job was submitted under, as its URL
-    # prefix in BROKER_WEBHOOK_ENDPOINTS, so signing never moves to another
-    # registration when the operator removes or adds one. NULL for a job stored before
-    # this version: WebhookQueue binds those at startup (Store.bind_webhook_endpoints).
-    # Tool declarations checked by an earlier 1.3 build are checked again, now also for
-    # credentials in URL paths: 0 becomes NULL (unchecked) and 1 becomes 2 (redacted,
-    # check again), so the sweep keeps such a job redacted. The ledger also counts the
-    # unconfirmed turns whose amount is unknown (no token counts, or no price), so the
-    # unconfirmed money can be read as a sum of known amounts. No statement may contain
-    # a semicolon: migrate() splits.
-    """
-    ALTER TABLE jobs ADD COLUMN webhook_endpoint TEXT;
-    UPDATE jobs SET tools_redacted = NULL WHERE tools_redacted = 0 AND tools IS NOT NULL;
-    UPDATE jobs SET tools_redacted = 2 WHERE tools_redacted = 1 AND tools IS NOT NULL;
-    ALTER TABLE savings_ledger ADD COLUMN unknown_amount_turns INTEGER NOT NULL DEFAULT 0
-    """,
+
+
+def _recorded_versions(conn: sqlite3.Connection) -> list[int] | None:
+    """The versions in schema_version; [] for an empty database, None for tables without
+    a version."""
+    if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
+        return []
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+    ).fetchone()
+    if row is None:
+        return None
+    versions = {r[0] for r in conn.execute("SELECT version FROM schema_version")}
+    if not versions or not all(isinstance(v, int) for v in versions):
+        return None
+    return sorted(versions)
+
+
+def _refusal(path: str, versions: list[int] | None) -> str | None:
+    """Why this release does not open a database with ``versions``, or None when it does."""
+    if versions == [] or versions == [SCHEMA_VERSION]:
+        return None
+    if versions is None:
+        return (
+            f"Database {path} has tables but no schema version, so this broker did not "
+            f"create it. This release opens only an empty database or one at schema "
+            f"version {SCHEMA_VERSION}. {_FRESH}"
+        )
+    version = max(v for v in versions if v != SCHEMA_VERSION)
+    if 1 <= version < SCHEMA_VERSION:
+        return (
+            f"Database {path} has schema version {version} from a pre-release build. This "
+            f"release does not upgrade pre-release databases. {_FRESH}"
+        )
+    return (
+        f"Database {path} has schema version {version}, which this release does not know "
+        f"(it opens version {SCHEMA_VERSION}). Run the release that wrote it, or start "
+        f"with a fresh database (a new BROKER_DB_PATH or an empty volume)."
+    )
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+# A table's shape: its columns (name, type, notnull, default, primary key position), its
+# indexes (name, unique, origin, partial, columns), its foreign keys, and the SQL text of
+# the table and its indexes, whitespace removed (CHECK constraints are only in the text).
+_TableShape = tuple[
+    tuple[tuple[Any, ...], ...],
+    tuple[tuple[Any, ...], ...],
+    tuple[tuple[Any, ...], ...],
+    tuple[str, ...],
 ]
 
-# Rows the startup sweep of stored tool declarations reads per transaction.
-REDACT_BATCH = 200
+
+# The statistics tables ANALYZE creates: SQLite's own, not part of the schema. Exempt by
+# exact name and type only; any other object, whatever its name, is compared.
+_STATISTICS_TABLES = frozenset({"sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"})
+
+
+def _objects(conn: sqlite3.Connection) -> list[tuple[str, str, str, str]]:
+    """Every schema object as (type, name, table, SQL text without whitespace)."""
+    return sorted(
+        (str(kind), str(name), str(table), "".join((text or "").split()))
+        for kind, name, table, text in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master"
+        )
+        if not (kind == "table" and name in _STATISTICS_TABLES)
+    )
+
+
+def _shape(conn: sqlite3.Connection) -> dict[str, _TableShape]:
+    """The shape of every table, read with PRAGMAs only (no write)."""
+    sql: dict[str, list[str]] = {}
+    for kind, _, table, text in _objects(conn):
+        if kind in ("table", "index"):
+            sql.setdefault(table, []).append(text)
+    shape: dict[str, _TableShape] = {}
+    for table in sorted(sql):
+        q = _quoted(table)
+        columns = tuple(tuple(r[1:6]) for r in conn.execute(f"PRAGMA table_info({q})"))
+        indexes = tuple(
+            sorted(
+                (
+                    name,
+                    unique,
+                    origin,
+                    partial,
+                    tuple(c[2] for c in conn.execute(f"PRAGMA index_info({_quoted(name)})")),
+                )
+                for _, name, unique, origin, partial in conn.execute(f"PRAGMA index_list({q})")
+            )
+        )
+        foreign = tuple(tuple(r[2:5]) for r in conn.execute(f"PRAGMA foreign_key_list({q})"))
+        shape[table] = (columns, indexes, foreign, tuple(sorted(sql[table])))
+    return shape
+
+
+def _schema_shape() -> dict[str, _TableShape]:
+    """The shape SCHEMA creates, from an in-memory database built from it."""
+    with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+        for statement in SCHEMA:
+            conn.execute(statement)
+        return _shape(conn)
+
+
+def _schema_objects() -> list[tuple[str, str, str, str]]:
+    with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+        for statement in SCHEMA:
+            conn.execute(statement)
+        return _objects(conn)
+
+
+# Derived from SCHEMA itself, so a column, constraint or object added to it is covered.
+_EXPECTED_SHAPE = _schema_shape()
+_EXPECTED_OBJECTS = _schema_objects()
+
+
+def _shape_problem(conn: sqlite3.Connection) -> str | None:
+    """How the schema differs from SCHEMA (names only, never values), or None."""
+    got = _shape(conn)
+    missing = sorted(set(_EXPECTED_SHAPE) - set(got))
+    unknown = sorted(set(got) - set(_EXPECTED_SHAPE))
+    problems = [f"missing table {t}" for t in missing]
+    problems += [f"unknown table {t}" for t in unknown]
+    # Triggers and views: SCHEMA has none of its own, so every one found is foreign.
+    expected = {(kind, name) for kind, name, _, _ in _EXPECTED_OBJECTS}
+    problems += [
+        f"unknown {kind} {name}"
+        for kind, name, _, _ in _objects(conn)
+        if kind in ("trigger", "view") and (kind, name) not in expected
+    ]
+    labels = ("columns", "indexes", "foreign keys", "definition")
+    for table in sorted(set(got) & set(_EXPECTED_SHAPE)):
+        for label, have, want in zip(labels, got[table], _EXPECTED_SHAPE[table], strict=True):
+            if have != want:
+                problems.append(f"{label} of {table} differ")
+                break
+    if not problems and _objects(conn) != _EXPECTED_OBJECTS:
+        # Backstop: every object and its SQL text, so nothing escapes by name or type.
+        problems.append("schema objects differ")
+    return "; ".join(problems) or None
+
+
+def _problem(path: str, conn: sqlite3.Connection) -> str | None:
+    """Why this release does not open the database on ``conn``, or None. Reads only."""
+    versions = _recorded_versions(conn)
+    refusal = _refusal(path, versions)
+    if refusal is not None or versions == []:
+        return refusal
+    detail = _shape_problem(conn)
+    if detail is None:
+        return None
+    return (
+        f"Database {path} records schema version {SCHEMA_VERSION} but does not have the "
+        f"schema of this release ({detail}), so this broker did not create it. {_FRESH}"
+    )
+
+
+def check_database(path: str) -> str:
+    """Raise ``UnsupportedDatabase`` unless ``path`` is absent, empty, or at SCHEMA_VERSION
+    with exactly the tables, columns and indexes of SCHEMA. Returns the path to open.
+
+    The path is resolved once (symbolic links followed): SQLite reads the target and its
+    -wal file next to the target, so the -wal check and every later open use the resolved
+    path, and the Store opens the returned one.
+
+    Read-only: the file is opened with ``mode=ro``, which never writes to the database
+    file, so a refused database keeps every byte. A read-write connection would not: a
+    -wal file left by a stop is copied into the database when the last connection
+    closes. An existing file is always read, an empty one too: a database created in WAL
+    mode keeps its first tables in the -wal file until a checkpoint. Without a -wal or
+    -journal file there is nothing outside the main file to read, and it is opened as
+    immutable, so SQLite does not create the -wal and -shm files either. Nothing is
+    created for an absent path; ``:memory:`` is always empty.
+    """
+    if path == ":memory:":
+        return path
+    file = Path(path).resolve()
+    if not file.exists():
+        return str(file)
+    sidecars = (file.with_name(file.name + suffix) for suffix in ("-wal", "-journal"))
+    mode = "mode=ro" if any(p.exists() for p in sidecars) else "mode=ro&immutable=1"
+    try:
+        conn = sqlite3.connect(f"{file.as_uri()}?{mode}", uri=True)
+    except sqlite3.Error as exc:
+        raise UnsupportedDatabase(f"Database {path} cannot be opened ({exc}). {_FRESH}") from exc
+    try:
+        problem = _problem(path, conn)
+    except sqlite3.Error as exc:
+        raise UnsupportedDatabase(
+            f"Database {path} cannot be read as a SQLite database ({exc}). {_FRESH}"
+        ) from exc
+    finally:
+        conn.close()
+    if problem is not None:
+        raise UnsupportedDatabase(problem)
+    return str(file)
+
+
 # Verified inbound webhook ids kept at most. Pruning by expiry bounds the table by the
 # delivery rate; this bounds it under a flood of distinct valid ids. The oldest ids go
 # first: a replay of an evicted id only asks for one more fetch, because job state
@@ -269,8 +457,10 @@ class Job:
     # Vendor tool declarations and allowlisted request fields, sent on every turn.
     tools: list[dict[str, Any]] | None = None
     vendor_options: dict[str, Any] | None = None
-    # True when the version 7 sweep removed credentials from tools stored before 1.3.
-    # Such tools are not what the caller declared, so they are never sent again.
+    # True when the stored tools are not what the caller declared (credentials removed),
+    # so they are never sent again. Submit refuses credential-bearing tools and stores
+    # False; no path of this release marks a row, and a marked one is refused at
+    # /continue rather than sent (fail closed).
     tools_redacted: bool = False
     # The BROKER_WEBHOOK_ENDPOINTS prefix the webhook_url matched at submit. Deliveries
     # are signed with that registration's current keys, or not sent once it is gone.
@@ -330,10 +520,25 @@ class Turn:
     after_seq: int | None = None
     request_hash: str | None = None
     # Usage provenance: the service tier the vendor named, where the usage came from
-    # (pricing.USAGE_*; None before 1.3), and a refusal explanation from the model.
+    # (pricing.USAGE_*; None while the turn has neither usage nor an outcome; every
+    # finished turn has one), and a refusal explanation from the model.
     vendor_tier: str | None = None
     usage_basis: str | None = None
     refusal: str | None = None
+    # The billing class and cost the savings ledger added for this turn when it
+    # finished (turns.ledger_*), so the views show what /savings counted, whatever
+    # price table is loaded later. None until the turn is ledgered.
+    charge: Charge | None = None
+    # Oversized fetch answers in a row and the limit they were read with (None without
+    # such a run); ``oversize_stopped``: the run stopped scheduling the turn (poller.py,
+    # OVERSIZE_STOP_AFTER). Kept apart from ``error``, which only shows it.
+    oversize_count: int = 0
+    oversize_limit: int | None = None
+    oversize_stopped: bool = False
+    # A create without a vendor id that provably started nothing: "refused" (a definite
+    # vendor refusal) or "not_sent" (never sent). None for every other turn, so a
+    # failed create without this record counts as one whose outcome is unknown.
+    create_outcome: str | None = None
 
 
 @dataclass
@@ -425,15 +630,17 @@ class LedgerEntry:
     tool_use_tokens: int
     standard_usd: Decimal
     actual_usd: Decimal
-    # Turns kept out of the fields above (from version 6): usage not confirmed by a
+    # Turns kept out of the fields above: usage not confirmed by a
     # terminal response at the priced vendor tier, with its money apart, and turns the
-    # vendor documents as not billed.
+    # vendor documents as not billed. The unconfirmed money is a partial sum of
+    # estimates at the requested tier's prices (whatever tier the vendor named), not a
+    # bound and not savings; /savings shows it as partial_estimate_*.
     unconfirmed_turns: int = 0
     unbilled_turns: int = 0
     unconfirmed_standard_usd: Decimal = Decimal(0)
     unconfirmed_actual_usd: Decimal = Decimal(0)
-    # Of unconfirmed_turns, those whose amount is unknown (no token counts, or no price;
-    # from version 9). The unconfirmed money above sums the known amounts only.
+    # Of unconfirmed_turns, those whose amount is unknown (no token counts, or no
+    # price). The unconfirmed money above sums the known amounts only.
     unknown_amount_turns: int = 0
 
 
@@ -490,7 +697,10 @@ def _job(row: sqlite3.Row) -> Job:
         idempotency_key=row["idempotency_key"],
         tools=json.loads(row["tools"]) if row["tools"] else None,
         vendor_options=json.loads(row["vendor_options"]) if row["vendor_options"] else None,
-        tools_redacted=bool(row["tools_redacted"]),
+        # Only the integer 0 means the tools are as declared. The column holds 0 or 1
+        # (NOT NULL, CHECK); anything else read anyway (NULL, empty text or blob, 0.0)
+        # counts as rewritten, so the tools are never resent (fail closed).
+        tools_redacted=not (type(row["tools_redacted"]) is int and row["tools_redacted"] == 0),
         webhook_endpoint=row["webhook_endpoint"],
     )
 
@@ -541,7 +751,29 @@ def _turn(row: sqlite3.Row) -> Turn:
         vendor_tier=row["vendor_tier"],
         usage_basis=row["usage_basis"],
         refusal=row["refusal"],
+        charge=_stored_charge(row),
+        oversize_count=row["oversize_count"],
+        oversize_limit=row["oversize_limit"],
+        oversize_stopped=bool(row["oversize_stopped"]),
+        create_outcome=row["create_outcome"],
     )
+
+
+def _stored_charge(row: sqlite3.Row) -> Charge | None:
+    """The charge ``Store._ledger_turn`` recorded on the turn, or None before that.
+
+    Only a row whose ``ledgered`` flag and ``ledger_billing`` agree has one: a charge on
+    a row not marked ledgered was never counted as recorded, so it is not shown either.
+    """
+    if row["ledger_billing"] is None or row["ledgered"] != 1:
+        return None
+    standard, tier = row["ledger_standard_usd"], row["ledger_tier_usd"]
+    cost = Cost(
+        None if standard is None else Decimal(standard),
+        None if tier is None else Decimal(tier),
+        row["ledger_cost_note"],
+    )
+    return Charge(row["ledger_billing"], cost)
 
 
 def _delivery(row: sqlite3.Row) -> Delivery:
@@ -552,9 +784,16 @@ class Store:
     """Thin repository over one SQLite connection, safe to share in one process."""
 
     def __init__(self, path: str, prices: PriceTable | None = None) -> None:
-        if path != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        # Before anything that writes (the WAL switch included): a database this release
+        # does not open is refused with every byte as it was. The resolved path is the
+        # one checked, so it is the one opened.
+        target = check_database(path)
+        if target != ":memory:":
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(target, check_same_thread=False, isolation_level=None)
+        # Until the schema check below passes, closing must not checkpoint: a refused
+        # database's -wal file would be copied into its main file.
+        self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._tx_depth = 0
@@ -570,14 +809,15 @@ class Store:
         # checkpoint_truncate(). Copies outside these files (backups, file system
         # snapshots, disk blocks the file system already released) are not reached.
         self._conn.execute("PRAGMA secure_delete = ON")
-        if path != ":memory:":
+        try:
+            self._create_schema(path)
+        except BaseException:
+            self._conn.close()
+            raise
+        self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+        # After the schema check, which writes nothing to a database it refuses.
+        if target != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
-        self.migrate()
-        # Backfills turns billed before the ledger existed (v1.1 databases) and marks
-        # turns finished before 1.3 without usage as ledgered, uncounted; idempotent.
-        self.ledger_unledgered()
-        # Removes credentials from tool declarations stored before 1.3; idempotent.
-        self.redact_stored_tools()
 
     def close(self) -> None:
         with self._lock:
@@ -613,27 +853,26 @@ class Store:
     # Schema
 
     def schema_version(self) -> int:
+        """The schema version recorded in the database."""
         with self._lock:
-            self._conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER)")
             row = self._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
             return int(row[0] or 0)
 
-    def migrate(self) -> None:
-        with self._lock:
-            current = self.schema_version()
-            for version, script in enumerate(MIGRATIONS, start=1):
-                if version <= current:
-                    continue
-                self._conn.execute("BEGIN")
-                try:
-                    for statement in script.split(";"):
-                        if statement.strip():
-                            self._conn.execute(statement)
-                    self._conn.execute("INSERT INTO schema_version VALUES (?)", (version,))
-                    self._conn.execute("COMMIT")
-                except Exception:
-                    self._conn.execute("ROLLBACK")
-                    raise
+    def _create_schema(self, path: str) -> None:
+        """Create SCHEMA on an empty database, or check that it is at SCHEMA_VERSION.
+
+        Checked again on this connection inside the write transaction, so a database that
+        changed after check_database is still refused, and two starts on one empty file
+        never both create the schema.
+        """
+        with self.transaction():
+            problem = _problem(path, self._conn)
+            if problem is not None:
+                raise UnsupportedDatabase(problem)
+            if self._conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
+                for statement in SCHEMA:
+                    self._conn.execute(statement)
+                self._conn.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
 
     def ping(self) -> bool:
         try:
@@ -671,34 +910,6 @@ class Store:
                     "tools_redacted": int(job.tools_redacted),
                 },
             )
-
-    def bind_webhook_endpoints(
-        self, resolve: Callable[[str], str | None], job_id: str | None = None
-    ) -> int:
-        """Record the registration of jobs stored before version 9; returns how many.
-
-        ``resolve`` maps a webhook_url to the prefix of the registration that covers it
-        now, or None. Only rows with a webhook_url and no recorded registration are
-        read, all of them or only ``job_id``. A URL that no registration covers stays
-        unbound: its deliveries are not sent, as for any unregistered URL, and it is
-        bound once the operator registers it. Restart-idempotent; one transaction.
-        """
-        bound = 0
-        with self.transaction():
-            rows = self._conn.execute(
-                """SELECT id, webhook_url FROM jobs
-                   WHERE webhook_url IS NOT NULL AND webhook_endpoint IS NULL
-                   AND (? IS NULL OR id = ?)""",
-                (job_id, job_id),
-            ).fetchall()
-            for row in rows:
-                prefix = resolve(row["webhook_url"])
-                if prefix is not None:
-                    self._conn.execute(
-                        "UPDATE jobs SET webhook_endpoint = ? WHERE id = ?", (prefix, row["id"])
-                    )
-                    bound += 1
-        return bound
 
     def get_job(self, job_id: str) -> Job | None:
         with self._lock:
@@ -1005,12 +1216,33 @@ class Store:
         return [_turn(r) for r in rows]
 
     def latest_vendor_turn(self, job_id: str) -> Turn | None:
-        """The newest turn the vendor accepted; skips follow-ups that never got a vendor id."""
+        """The newest turn the vendor accepted; skips follow-ups that never got a vendor id.
+
+        One lookup in ``turns_accepted``, however many failed attempts follow that turn.
+        """
         with self._lock:
             row = self._conn.execute(
-                """SELECT * FROM turns WHERE job_id = ? AND vendor_id IS NOT NULL
+                """SELECT * FROM turns INDEXED BY turns_accepted
+                   WHERE job_id = ? AND vendor_id IS NOT NULL
                    ORDER BY seq DESC LIMIT 1""",
                 (job_id,),
+            ).fetchone()
+        return _turn(row) if row else None
+
+    def first_unknown_create_after(self, job_id: str, after_seq: int) -> Turn | None:
+        """The first turn after ``after_seq`` without a vendor id whose create may have
+        started: one not recorded as refused or never sent (``create_outcome``).
+
+        One lookup in ``turns_unknown_create``: only such turns are in that index, so the
+        cost does not grow with the refused or unsent attempts on record.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT * FROM turns INDEXED BY turns_unknown_create
+                   WHERE job_id = ? AND seq > ? AND vendor_id IS NULL
+                   AND create_outcome IS NULL
+                   ORDER BY seq LIMIT 1""",
+                (job_id, after_seq),
             ).fetchone()
         return _turn(row) if row else None
 
@@ -1048,6 +1280,10 @@ class Store:
             "vendor_tier",
             "usage_basis",
             "refusal",
+            "oversize_count",
+            "oversize_limit",
+            "oversize_stopped",
+            "create_outcome",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -1069,7 +1305,7 @@ class Store:
                     value = json.dumps([asdict(c) for c in value])
                 elif key == "usage":
                     value = json.dumps(asdict(value)) if value is not None else None
-                elif key == "overdue":
+                elif key in ("overdue", "oversize_stopped"):
                     value = int(bool(value))
                 values[key] = value
             assignments = ", ".join(f"{k} = :{k}" for k in values)
@@ -1078,9 +1314,8 @@ class Store:
                 {**values, "turn_id": turn_id},
             )
             if fields.get("finished_at") is not None:
-                # A turn this version ends without usage and without the adapter's
-                # statement has unknown token counts. A NULL basis on a finished turn
-                # then always means a turn finished before 1.3 (see _ledger_turn).
+                # A turn that ends without usage and without the adapter's statement
+                # has unknown token counts, so a finished turn never has a NULL basis.
                 self._conn.execute(
                     """UPDATE turns SET usage_basis = ? WHERE id = ?
                        AND usage IS NULL AND usage_basis IS NULL""",
@@ -1148,27 +1383,30 @@ class Store:
         the turn finished and is frozen in the ledger. A job counts once, in the
         bucket of its first counted turn. Returns True when the turn was added.
 
-        Only a turn whose usage is confirmed (pricing.billing_class: CONFIRMED, or
-        LEGACY for turns from before 1.3) adds to jobs, turns, tokens and money. An
-        unconfirmed turn adds to ``unconfirmed_turns`` and its money to the separate
-        unconfirmed columns; a turn the vendor does not bill adds to ``unbilled_turns``.
-        Class and cost come from ``pricing.charge``, which the job and turn views use
-        too. Every finished turn is ledgered exactly once, whatever the provider and
+        Only a turn whose usage is confirmed (pricing.billing_class: CONFIRMED) adds
+        to jobs, turns, tokens and money. An unconfirmed turn adds to
+        ``unconfirmed_turns`` and its money to the separate unconfirmed columns; a turn
+        the vendor does not bill adds to ``unbilled_turns``.
+        Class and cost come from ``pricing.charge`` and are stored on the turn with the
+        ledger mark (``_mark_ledgered``); the job and turn views show that stored charge.
+        Every finished turn is ledgered exactly once, whatever the provider and
         whichever path ended it: a turn without usage adds to ``unbilled_turns`` when
         its ``usage_basis`` says the vendor does not bill it, otherwise to
         ``unconfirmed_turns`` and ``unknown_amount_turns`` without money (counted,
-        amount unknown). The exception is a turn finished before 1.3 without usage
-        (LEGACY: ``usage_basis`` NULL, which this version never leaves on a finished
-        turn): 1.2 left it out of the ledger, so it is marked ledgered without being
-        counted, and False is returned for it.
+        amount unknown).
         """
         row = self._conn.execute(
-            """SELECT t.job_id, t.usage, t.finished_at, t.ledgered, t.usage_basis,
+            """SELECT t.job_id, t.usage, t.finished_at, t.ledgered, t.ledger_billing,
+                      t.usage_basis,
                       t.vendor_tier, j.provider, j.model, j.tier, j.ledger_counted
                FROM turns t JOIN jobs j ON j.id = t.job_id WHERE t.id = ?""",
             (turn_id,),
         ).fetchone()
         if row is None or row["ledgered"] or row["finished_at"] is None:
+            return False
+        if row["ledger_billing"] is not None:
+            # A stored charge without the ledgered flag breaks the invariant the turns
+            # CHECK enforces: the turn may be counted already. Never count it again.
             return False
         usage = Usage(**json.loads(row["usage"])) if row["usage"] is not None else None
         provider, model, tier = row["provider"], row["model"], row["tier"]
@@ -1183,10 +1421,6 @@ class Store:
             row["finished_at"],
         )
         counted, cost = charged.billing, charged.cost
-        if counted == LEGACY and usage is None:
-            # As 1.2 counted it: not at all.
-            self._conn.execute("UPDATE turns SET ledgered = 1 WHERE id = ?", (turn_id,))
-            return False
         priced = cost.standard_usd is not None and cost.tier_usd is not None
         key = (utc_day(row["finished_at"]), provider, tier, model)
         where = "day = ? AND provider = ? AND tier = ? AND model = ?"
@@ -1195,9 +1429,9 @@ class Store:
             key,
         )
         # charge() never confirms a turn without usage; the test also narrows the type.
-        if counted not in (CONFIRMED, LEGACY) or usage is None:
+        if counted != CONFIRMED or usage is None:
             self._ledger_unconfirmed(counted, cost, key, where)
-            self._conn.execute("UPDATE turns SET ledgered = 1 WHERE id = ?", (turn_id,))
+            self._mark_ledgered(turn_id, charged)
             return True
         bucket = self._conn.execute(
             f"SELECT standard_usd, actual_usd FROM savings_ledger WHERE {where}",  # noqa: S608
@@ -1230,10 +1464,38 @@ class Store:
                 *key,
             ),
         )
-        self._conn.execute("UPDATE turns SET ledgered = 1 WHERE id = ?", (turn_id,))
+        self._mark_ledgered(turn_id, charged)
         if new_job:
             self._conn.execute("UPDATE jobs SET ledger_counted = 1 WHERE id = ?", (row["job_id"],))
         return True
+
+    def _ledger_inconsistent(self, job_id: str) -> bool:
+        """True when a turn of the job breaks the ledger invariant of the turns CHECK."""
+        row = self._conn.execute(
+            """SELECT 1 FROM turns WHERE job_id = ?
+               AND (ledgered = 1) != (ledger_billing IS NOT NULL) LIMIT 1""",
+            (job_id,),
+        ).fetchone()
+        return row is not None
+
+    def _mark_ledgered(self, turn_id: int, charged: Charge) -> None:
+        """Mark the turn ledgered and store the charge the ledger added for it.
+
+        Same statement, same transaction as the ledger row: a ledgered turn always has
+        its charge, and the views read it instead of pricing the turn again.
+        """
+        cost = charged.cost
+        self._conn.execute(
+            """UPDATE turns SET ledgered = 1, ledger_billing = ?, ledger_standard_usd = ?,
+               ledger_tier_usd = ?, ledger_cost_note = ? WHERE id = ?""",
+            (
+                charged.billing,
+                None if cost.standard_usd is None else format(cost.standard_usd, "f"),
+                None if cost.tier_usd is None else format(cost.tier_usd, "f"),
+                cost.note,
+                turn_id,
+            ),
+        )
 
     def _ledger_unconfirmed(
         self, counted: str, cost: Cost, key: tuple[str, str, str, str], where: str
@@ -1267,24 +1529,6 @@ class Store:
                 unconfirmed_standard_usd = ?, unconfirmed_actual_usd = ? WHERE {where}""",  # noqa: S608
             (0 if known else 1, format(standard, "f"), format(actual, "f"), *key),
         )
-
-    def ledger_unledgered(self) -> int:
-        """Ledger every finished turn that is not in the ledger yet; returns the count.
-
-        Idempotent. Run at startup, before the startup recovery, it backfills turns
-        billed before the ledger existed (v1.1). Turns finished before 1.3 without
-        usage are marked ledgered without being counted, as 1.2 left them out. Turns
-        the startup recovery ends (``fail_stale_submitting``) are ledgered in that
-        recovery's own transaction, and a purge ledgers what it deletes, so neither
-        waits for a later start. Turns are taken in ``finished_at`` order, so a job
-        counts on its first day.
-        """
-        with self.transaction():
-            rows = self._conn.execute(
-                """SELECT id FROM turns WHERE ledgered = 0
-                   AND finished_at IS NOT NULL ORDER BY finished_at, id"""
-            ).fetchall()
-            return sum(1 for r in rows if self._ledger_turn(int(r["id"])))
 
     def ledger_entries(self, since_day: str | None = None) -> list[LedgerEntry]:
         """Ledger rows of ``since_day`` (YYYY-MM-DD, UTC) and later, or all rows.
@@ -1367,6 +1611,16 @@ class Store:
                     for row in cursor:
                         if skip is not None and skip(row["id"]):
                             continue
+                        if self._ledger_inconsistent(row["id"]):
+                            # Kept with its evidence for reconciliation: its ledger
+                            # charge and flag disagree, so purging could count a turn
+                            # twice or drop one the ledger never counted.
+                            log.error(
+                                "job not purged: a turn's ledger flag and stored charge "
+                                "disagree; reconcile the database",
+                                extra={"job_id": row["id"]},
+                            )
+                            continue
                         ids.append((row["id"],))
                         if len(ids) >= batch:
                             break
@@ -1394,79 +1648,6 @@ class Store:
                     (len(ids),),
                 )
         return len(ids)
-
-    def redact_stored_tools(self) -> int:
-        """Rewrite tool declarations stored before 1.3 without credentials.
-
-        Reads only rows that migrations 7 and 9 left unchecked (``tools_redacted`` NULL,
-        or 2 for a row an earlier 1.3 build already redacted), in batches; each batch
-        commits its rewrites, its marks and a pending checkpoint together, so a stop
-        part way leaves the rest for the next start. A row whose declarations hold
-        credentials by the precise rules (``tool_policy.credential_paths`` with
-        ``opaque=False``: credential names, userinfo, credential-named parameters, known
-        formats, JWTs, ``Bearer`` values; never the opaque URL heuristic, whose false
-        positive would rewrite a declaration for good) gets ``redact_tool_credentials``
-        applied and ``tools_redacted`` 1: only the credential fields and URL parts are
-        removed, every other declaration and field stays as stored. Any other row is
-        left as it is, with 0, or 1 when it was redacted before. The walk and the copy
-        are iterative, so any depth 1.2 could store is handled; the submit depth limit
-        applies to new submissions only. secure_delete zeroes the old values in the
-        pages, and the checkpoint at the end copies those pages over the main file and
-        empties the log, as after a purge. Returns the number of rows rewritten.
-        """
-        changed = 0
-        last = ""
-        while True:
-            with self.transaction():
-                rows = self._conn.execute(
-                    """SELECT id, tools, tools_redacted FROM jobs
-                       WHERE (tools_redacted IS NULL OR tools_redacted = 2) AND id > ?
-                       ORDER BY id LIMIT ?""",
-                    (last, REDACT_BATCH),
-                ).fetchall()
-                rewritten = 0
-                for row in rows:
-                    last = row["id"]
-                    try:
-                        tools = json.loads(row["tools"]) if row["tools"] else None
-                    except RecursionError:
-                        # Deeper than this interpreter's JSON parser reaches (about
-                        # 10,000 levels). 1.2 parsed the same text at submit, so only
-                        # another Python build gets here; unreadable means unchecked,
-                        # so the declarations are dropped (fail closed).
-                        found, clean = True, None
-                    else:
-                        # Precise rules only: the opaque URL rule can be wrong, and
-                        # this rewrite is permanent and blocks continuation.
-                        found = bool(credential_paths(tools, opaque=False))
-                        clean = redact_tool_credentials(tools, opaque=False) if found else tools
-                    if found:
-                        self._conn.execute(
-                            "UPDATE jobs SET tools = ?, tools_redacted = 1 WHERE id = ?",
-                            (_json_or_none(clean), row["id"]),
-                        )
-                        rewritten += 1
-                    else:
-                        # A row redacted before stays redacted: its declarations are
-                        # not what the caller sent.
-                        self._conn.execute(
-                            "UPDATE jobs SET tools_redacted = ? WHERE id = ?",
-                            (1 if row["tools_redacted"] == 2 else 0, row["id"]),
-                        )
-                if rewritten:
-                    self._conn.execute(
-                        """INSERT INTO pending_checkpoint (id, jobs) VALUES (1, ?)
-                           ON CONFLICT (id) DO UPDATE SET jobs = jobs + excluded.jobs""",
-                        (rewritten,),
-                    )
-                changed += rewritten
-            if len(rows) < REDACT_BATCH:
-                break
-        if changed:
-            # A busy checkpoint, or a stop before it, leaves the pending row; the
-            # retention sweep retries it like one after a purge.
-            self.checkpoint_truncate()
-        return changed
 
     def checkpoint_pending(self) -> bool:
         """True when a purge committed deletes that no checkpoint has truncated yet."""
@@ -1538,20 +1719,38 @@ class Store:
     # Poll requests (inbound events)
 
     def request_poll(self, turn_id: int, now: float) -> None:
-        """Store a request to fetch this turn now: the next poll is ``now``.
+        """Store a request to fetch this turn now: the next poll is ``now`` at the latest.
 
         ``poll_requested_at`` keeps the earliest request that no fetch has answered yet.
         ``schedule_poll`` never sets the next poll later than it, and
         ``open_poll_requests`` finds it again after any other write that did, a restart
         included. A fetch that started after the request clears it (``clear_poll_request``).
+        A later request never moves the next poll later: it stays at the earliest of the
+        next poll already set, the open request and ``now``. Due turns are served oldest
+        first, so a second event must not put the turn behind work that came due since.
         """
         with self._lock:
             self._conn.execute(
-                """UPDATE turns SET next_poll_at = ?,
-                       poll_requested_at = COALESCE(poll_requested_at, ?)
-                   WHERE id = ?""",
-                (now, now, turn_id),
+                """UPDATE turns SET
+                       next_poll_at = MIN(COALESCE(next_poll_at, :now),
+                                          COALESCE(poll_requested_at, :now), :now),
+                       poll_requested_at = COALESCE(poll_requested_at, :now)
+                   WHERE id = :id""",
+                {"now": now, "id": turn_id},
             )
+
+    def restore_poll_request(self, turn_id: int, now: float) -> bool:
+        """Move the next poll back to the open request's time if a later write pushed it
+        later; never later than ``now``, in case the clock stepped back. Returns whether
+        it moved. The condition is checked again in the UPDATE itself."""
+        with self._lock:
+            cur = self._conn.execute(
+                """UPDATE turns SET next_poll_at = MIN(poll_requested_at, :now)
+                   WHERE id = :id AND poll_requested_at IS NOT NULL
+                   AND (next_poll_at IS NULL OR next_poll_at > MIN(poll_requested_at, :now))""",
+                {"now": now, "id": turn_id},
+            )
+        return cur.rowcount == 1
 
     def schedule_poll(self, turn_id: int, when: float, attempts: int) -> None:
         """Set the next poll and the backoff count, never later than an open poll request."""
@@ -1574,6 +1773,33 @@ class Store:
                    WHERE id = ? AND poll_requested_at IS NOT NULL""",
                 (turn_id,),
             )
+
+    def retire_poll_request(self, turn_id: int, kept: float | None) -> None:
+        """Close the requests a recorded fetch answered, keeping one made while it ran.
+
+        The fetch answered every request that was open when it started. ``kept`` is the
+        time of the earliest request that came in while it ran (None when none did): it
+        stays open, due from its own time, so a turn reminded during each fetch does not
+        keep the time of a request already answered. Joins the caller's transaction, so
+        it commits with the recorded outcome.
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE turns SET poll_requested_at = ? WHERE id = ?", (kept, turn_id)
+            )
+
+    def oversize_stopped_turns(self) -> list[Turn]:
+        """Active turns no longer scheduled for oversized fetch answers, oldest first."""
+        states = [s.value for s in ACTIVE]
+        marks = ",".join("?" for _ in states)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT * FROM turns INDEXED BY turns_oversize_stopped
+                    WHERE oversize_stopped = 1 AND state IN ({marks})
+                    ORDER BY id""",  # noqa: S608
+                states,
+            ).fetchall()
+        return [_turn(r) for r in rows]
 
     def open_poll_requests(self) -> list[tuple[int, str, bool]]:
         """Turns with an open poll request whose next poll is later than the request, or

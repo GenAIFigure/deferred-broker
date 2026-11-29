@@ -9,7 +9,7 @@ from conftest import AUTH, Clock, running
 from pydantic import SecretStr, ValidationError
 from test_webhooks import SECRET, Capture, hook_settings
 
-from deferred_broker.config import Settings, WebhookEndpoint
+from deferred_broker.config import Settings, WebhookEndpoint, endpoint_for
 from deferred_broker.providers.fake import FakeProvider
 from deferred_broker.states import JobState
 from deferred_broker.store import Job, Store
@@ -18,7 +18,9 @@ from deferred_broker.webhooks import WebhookQueue
 CONTROL_URL = "https://8.8.8.8/hook\u0001x"
 
 
-def stored_job(store: Store, url: str, job_id: str = "job_1") -> Job:
+def stored_job(store: Store, queue: WebhookQueue, url: str, job_id: str = "job_1") -> Job:
+    """A finished job with the registration submit records for ``url``."""
+    endpoint = endpoint_for(url, queue._settings.webhook_endpoints)
     job = Job(
         id=job_id,
         provider="fake",
@@ -38,6 +40,7 @@ def stored_job(store: Store, url: str, job_id: str = "job_1") -> Job:
         estimate={},
         continuation_id=None,
         last_error=None,
+        webhook_endpoint=endpoint.prefix if endpoint is not None else None,
     )
     store.insert_job(job)
     return job
@@ -54,7 +57,7 @@ async def test_url_httpx_cannot_build_is_one_counted_attempt(make_settings):
     clock = Clock()
     capture = Capture([200])
     store, queue = queue_for(hook_settings(make_settings), capture, clock)
-    queue.enqueue(stored_job(store, CONTROL_URL), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, CONTROL_URL), JobState.COMPLETED, None)
     assert await queue.run_once() == 1
     [delivery] = store.deliveries_for_job("job_1")
     assert delivery.state == "pending" and delivery.attempts == 1
@@ -67,7 +70,7 @@ async def test_dispatcher_loop_does_not_spin_on_a_failing_delivery(make_settings
     clock = Clock()
     capture = Capture([200])
     store, queue = queue_for(hook_settings(make_settings), capture, clock)
-    queue.enqueue(stored_job(store, CONTROL_URL), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, CONTROL_URL), JobState.COMPLETED, None)
     calls = 0
     deliver = queue.deliver
 
@@ -99,7 +102,7 @@ async def test_undecodable_secret_is_one_counted_attempt(make_settings):
     )
     capture = Capture([200])
     store, queue = queue_for(settings, capture, clock)
-    queue.enqueue(stored_job(store, "https://hooks.example.com/b"), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, "https://hooks.example.com/b"), JobState.COMPLETED, None)
     await queue.run_once()
     [delivery] = store.deliveries_for_job("job_1")
     assert delivery.state == "pending" and delivery.attempts == 1
@@ -120,7 +123,7 @@ async def test_unexpected_error_records_only_its_type(make_settings, monkeypatch
         raise RuntimeError("detail that may quote request data")
 
     monkeypatch.setattr(queue._client, "build_request", broken)
-    queue.enqueue(stored_job(store, "https://hooks.example.com/b"), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, "https://hooks.example.com/b"), JobState.COMPLETED, None)
     await queue.run_once()
     [delivery] = store.deliveries_for_job("job_1")
     assert delivery.attempts == 1 and delivery.next_attempt_at > clock()
@@ -131,7 +134,7 @@ async def test_error_outside_deliver_still_counts_and_backs_off(make_settings, m
     clock = Clock()
     capture = Capture([200])
     store, queue = queue_for(hook_settings(make_settings), capture, clock)
-    queue.enqueue(stored_job(store, "https://hooks.example.com/b"), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, "https://hooks.example.com/b"), JobState.COMPLETED, None)
 
     def broken(job_id):
         raise RuntimeError("store hiccup")

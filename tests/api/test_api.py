@@ -742,7 +742,12 @@ async def test_stale_followup_fails_the_turn_and_notes_the_job(make_settings):
         assert view["last_error"] == FOLLOWUP_UNKNOWN
         assert [t["state"] for t in view["turns"]] == ["completed", "failed"]
         retry = {"after_turn": 2, "input": "x"}
-        again = await client.post(f"/jobs/{job_id}/continue", json=retry, headers=AUTH)
+        # The vendor may have accepted turn 2: continuing past it needs the caller's
+        # explicit acceptance of that risk.
+        refused = await client.post(f"/jobs/{job_id}/continue", json=retry, headers=AUTH)
+        assert refused.status_code == 409 and "accept_unknown_outcome" in refused.text
+        accepted = {**retry, "accept_unknown_outcome": True}
+        again = await client.post(f"/jobs/{job_id}/continue", json=accepted, headers=AUTH)
         assert again.status_code == 202
         assert again.json()["last_error"] is None
 

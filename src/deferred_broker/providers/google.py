@@ -40,7 +40,13 @@ import httpx
 from pydantic import SecretStr
 
 from deferred_broker.logging import get_logger, sanitise
-from deferred_broker.pricing import USAGE_PARTIAL, USAGE_UNBILLED, USAGE_UNCOUNTED
+from deferred_broker.pricing import (
+    EXPECTED_VENDOR_TIER,
+    USAGE_PARTIAL,
+    USAGE_UNBILLED,
+    USAGE_UNCOUNTED,
+    USAGE_UNDOCUMENTED,
+)
 from deferred_broker.providers import http
 from deferred_broker.providers.base import (
     ProviderError,
@@ -51,6 +57,7 @@ from deferred_broker.providers.base import (
     Usage,
     check_option_keys,
     handle_from_create,
+    token_count,
 )
 from deferred_broker.states import JobState
 
@@ -105,7 +112,8 @@ class StaticToken:
         if not value or not all("!" <= c <= "~" for c in value):
             raise ProviderError(
                 "GOOGLE_ACCESS_TOKEN is not a usable bearer token (empty, or holds spaces, "
-                f"control or non-ASCII characters); {NOT_SENT}"
+                f"control or non-ASCII characters); {NOT_SENT}",
+                not_sent=True,
             )
         return value
 
@@ -126,51 +134,71 @@ class AdcToken:
         self._lock = asyncio.Lock()
 
     async def token(self) -> str:
-        async with self._lock:
-            if not self._credentials.valid:
-                request = self._transport.Request()
-                try:
-                    await asyncio.to_thread(self._credentials.refresh, request)
-                except Exception as exc:
-                    # Only the type: google-auth messages can quote credential details.
+        # The wait for the lock and the refresh come before any request exists: a create
+        # cancelled here sent nothing (http.nothing_sent_yet).
+        with http.nothing_sent_yet():
+            async with self._lock:
+                if not self._credentials.valid:
+                    request = self._transport.Request()
+                    try:
+                        await asyncio.to_thread(self._credentials.refresh, request)
+                    except Exception as exc:
+                        # Only the type: google-auth messages can quote credential details.
+                        raise ProviderError(
+                            f"Google ADC token refresh failed ({type(exc).__name__}); {NOT_SENT}",
+                            not_sent=True,
+                        ) from exc
+                token = self._credentials.token
+                if not token:
                     raise ProviderError(
-                        f"Google ADC token refresh failed ({type(exc).__name__}); {NOT_SENT}"
-                    ) from exc
-            token = self._credentials.token
-            if not token:
-                raise ProviderError(f"Google ADC returned no access token; {NOT_SENT}")
-            return str(token)
+                        f"Google ADC returned no access token; {NOT_SENT}", not_sent=True
+                    )
+                return str(token)
 
 
 # Usage counts without which a turn's usage is unknown; see parse_usage.
 REQUIRED_USAGE_KEYS = ("total_input_tokens", "total_output_tokens")
 
 
-def _int(value: Any) -> int:
-    return value if isinstance(value, int) else 0
+# Counts that may be absent: an absent (or null) one is zero, see parse_usage.
+OPTIONAL_USAGE_KEYS = ("total_cached_tokens", "total_thought_tokens", "total_tool_use_tokens")
 
 
 def parse_usage(raw: Any) -> Usage | None:
-    """The usage object as Usage, or None when it is absent or lacks a required count.
+    """The usage object as Usage, or None when it is absent or a count is unknown.
 
     ``total_input_tokens`` and ``total_output_tokens`` are required: a missing one is
     an unknown count, not zero, so the turn has no usage (unpriced, and the resume
     check falls back to the previous turn's max_output_tokens). Unverified: a missing
     cached, thought or tool-use count is zero; the documented samples leave these
-    counts out when nothing was spent on them.
+    counts out when nothing was spent on them. Any count that is present but not a
+    valid count (base.token_count: negative, above base.MAX_TOKEN_COUNT, a bool, a
+    float or text) makes the whole usage unknown, never priced.
     """
     if not isinstance(raw, dict):
         return None
-    if not all(isinstance(raw.get(k), int) for k in REQUIRED_USAGE_KEYS):
-        return None
+    counts: dict[str, int] = {}
+    for key in REQUIRED_USAGE_KEYS:
+        count = token_count(raw.get(key))
+        if count is None:
+            return None
+        counts[key] = count
+    for key in OPTIONAL_USAGE_KEYS:
+        value = raw.get(key)
+        count = 0 if value is None else token_count(value)
+        if count is None:
+            return None
+        counts[key] = count
     # Unverified: total_cached_tokens is a subset of total_input_tokens.
-    return Usage(
-        input_tokens=_int(raw.get("total_input_tokens")),
-        cached_input_tokens=_int(raw.get("total_cached_tokens")),
-        output_tokens=_int(raw.get("total_output_tokens")),
-        thinking_tokens=_int(raw.get("total_thought_tokens")),
-        tool_use_tokens=_int(raw.get("total_tool_use_tokens")),
+    usage = Usage(
+        input_tokens=counts["total_input_tokens"],
+        cached_input_tokens=counts["total_cached_tokens"],
+        output_tokens=counts["total_output_tokens"],
+        thinking_tokens=counts["total_thought_tokens"],
+        tool_use_tokens=counts["total_tool_use_tokens"],
     )
+    # More cached tokens than input tokens contradicts that: unknown, never priced.
+    return usage if usage.parts_fit() else None
 
 
 def _error_text(data: dict[str, Any]) -> str | None:
@@ -220,20 +248,31 @@ def parse_interaction(data: dict[str, Any]) -> TurnStatus:
 
     # Unverified: where the continuation token sits on a requires_continuation interaction.
     token = data.get("continuation_token")
+    tier = data.get("service_tier")
+    vendor_tier = tier if isinstance(tier, str) and tier else None
     # Deferred billing (checked 2026-11-29): "Single-call turns that end as failed ...
     # aren't billed", while in a multi-step tool loop "completed model calls before a
     # failure are billed, but the failed call isn't". The response does not say how many
     # calls ran. Unverified: a failed interaction without model output or call steps is
     # read as a single failed call (unbilled); with such steps some billed work ran
     # before the failure and its amount is unknown (partial).
+    # Both rules are on the Deferred page only, so they apply only when the response
+    # names the Deferred tier. Any other failure (Standard, another value, or no tier),
+    # with or without steps, has no documented billing: never reported as free nor as
+    # partly billed, but undocumented with usage and uncounted without. Cancel billing
+    # is not documented on any tier either.
     basis: str | None = None
     usage = parse_usage(data.get("usage"))
-    if state is JobState.FAILED:
+    raw_usage = isinstance(data.get("usage"), dict)
+    deferred = vendor_tier == EXPECTED_VENDOR_TIER[("google", "deferred")]
+    if state is JobState.FAILED and deferred:
         basis = USAGE_PARTIAL if worked else USAGE_UNBILLED
-    elif usage is None and isinstance(data.get("usage"), dict):
-        # A usage object without a required count: billed work of unknown size.
+    elif state in (JobState.FAILED, JobState.CANCELLED) and usage is not None:
+        basis = USAGE_UNDOCUMENTED
+    elif state is JobState.FAILED or (usage is None and raw_usage):
+        # No usage, or a usage object without a valid required count: billed work of
+        # unknown size, or none; the counts are unknown either way.
         basis = USAGE_UNCOUNTED
-    tier = data.get("service_tier")
     return TurnStatus(
         state=state,
         vendor_status=status,
@@ -242,7 +281,7 @@ def parse_interaction(data: dict[str, Any]) -> TurnStatus:
         error=sanitise(_error_text(data)),
         tool_calls=tuple(calls),
         continuation_token=str(token) if token else None,
-        vendor_tier=tier if isinstance(tier, str) and tier else None,
+        vendor_tier=vendor_tier,
         usage_basis=basis,
     )
 

@@ -49,8 +49,8 @@ async def test_a_create_lost_to_a_stop_is_ledgered_in_the_next_start(make_settin
                 "unconfirmed_turns": 1,
                 "unknown_amount_turns": 1,
                 "unbilled_turns": 0,
-                "unconfirmed_standard_cost_usd": "0.000000",
-                "unconfirmed_tier_cost_usd": "0.000000",
+                "partial_estimate_standard_usd": "0.000000",
+                "partial_estimate_requested_tier_usd": "0.000000",
             }
         ]
         view = (await client.get("/jobs/job_lost", headers=AUTH)).json()

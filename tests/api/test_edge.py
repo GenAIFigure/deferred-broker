@@ -111,7 +111,7 @@ async def test_job_detail_redacts_rows_stored_by_older_versions(make_settings, c
         assert "authorization" not in tool and "headers" not in tool
         assert tool["server_url"] == "https://mcp.example.com/sse?api_key=REDACTED"
         assert tool["server_label"] == "wiki"
-        # The stored row itself is left for the data migration.
+        # Only the view is redacted: the stored row is not changed.
         assert app.state.store.get_job("job_v12").tools == stored_tools
 
 

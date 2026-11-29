@@ -23,9 +23,17 @@ TOKEN_CLASSES = ("input", "cached_input", "cache_write", "output", "thinking", "
 USAGE_FINAL = "final"  # a terminal vendor response that the vendor bills
 USAGE_INTERIM = "interim"  # a nonterminal response; the turn ended without a final one
 USAGE_UNBILLED = "unbilled"  # the vendor documents the outcome as not billed
-USAGE_PARTIAL = "partial"  # some billed work before a failure; the billed amount is unknown
-# A terminal outcome with usage whose billing the vendor does not document (OpenAI
-# failed or cancelled responses, checked 2026-11-29).
+# The create never left the broker (it failed before any HTTP request existed), so the
+# vendor cannot have seen or billed it. Not billed like USAGE_UNBILLED, but on the
+# broker's own evidence, not on a vendor rule, so it reads differently.
+USAGE_NOT_SENT = "not_sent"
+# Some billed work before a failure, of unknown amount. Only for a Google failure served
+# at the Deferred tier with model output or call steps (the Deferred page's tool-loop rule).
+USAGE_PARTIAL = "partial"
+# A terminal outcome with usage whose billing the vendor does not document: OpenAI
+# failed or cancelled responses (checked 2026-11-29); Google cancelled interactions,
+# and Google failures whose response does not name the Deferred tier, whose no-charge
+# rule for failed turns is the only failure billing rule the repository quotes.
 USAGE_UNDOCUMENTED = "undocumented"
 # No complete token counts: a terminal response without a usage object or without the
 # input or output count, or a turn that ended without any vendor usage (a create whose
@@ -37,7 +45,6 @@ USAGE_UNCOUNTED = "uncounted"
 CONFIRMED = "confirmed"
 UNCONFIRMED = "unconfirmed"
 UNBILLED = "unbilled"
-LEGACY = "legacy"  # recorded before 1.3, without provenance; counted as 1.2 counted it
 
 # The service tier a vendor response must name for the broker tier's price to hold.
 # OpenAI: the broker sends service_tier "default" (Standard) on every request, windows
@@ -56,10 +63,19 @@ EXPECTED_VENDOR_TIER: dict[tuple[str, str], str] = {
 }
 # Shown as the cost note of a turn the vendor documents as not billed.
 NOT_BILLED = "not billed: the vendor documents this outcome as not billed"
+# Shown as the cost note of a turn whose create was never sent (USAGE_NOT_SENT).
+NOT_SENT = "not sent to the vendor, so not billed"
 # Shown as the cost note of a finished turn whose token counts are unknown.
 COUNT_UNKNOWN = "token count unknown"
-# Shown as the cost note of a turn finished before 1.3 without token counts.
-LEGACY_NOT_COUNTED = "not counted: finished before version 1.3 without token counts, as 1.2 left it"
+# Shown as the cost note of a turn whose stored parts exceed their totals
+# (Usage.parts_fit). The adapters never store such usage; this guards any other path.
+COUNTS_CONTRADICT = "token counts contradict each other"
+# Shown as the cost note of a priced unconfirmed turn. Its usage is priced at the broker
+# tier the job requested, whatever tier the vendor names, so the vendor may bill more or
+# less: an estimate, not an amount owed and not savings.
+UNCONFIRMED_ESTIMATE = (
+    "estimate at the requested tier's prices; the vendor has not confirmed this amount"
+)
 
 
 def billing_class(
@@ -70,7 +86,7 @@ def billing_class(
     *,
     discounted: bool = True,
 ) -> str:
-    """CONFIRMED, UNCONFIRMED, UNBILLED or LEGACY for a finished turn.
+    """CONFIRMED, UNCONFIRMED or UNBILLED for a finished turn.
 
     Confirmed needs usage from a terminal vendor response whose billing the vendor
     documents (``USAGE_FINAL``) and a served tier that matches the priced one. A
@@ -83,10 +99,12 @@ def billing_class(
     (``discounted`` False, see ``PriceTable.discounted``): no vendor tier value is
     documented for Google Standard, and the turn's jobs, turns and tokens stay in the
     totals. On a discounted tier an absent vendor tier is unconfirmed.
+
+    A finished turn always has a ``usage_basis`` (Store.update_turn records
+    ``uncounted`` when nothing else does). One without it has no provenance, so it is
+    unconfirmed, never counted as confirmed money.
     """
-    if usage_basis is None:
-        return LEGACY
-    if usage_basis == USAGE_UNBILLED:
+    if usage_basis in (USAGE_UNBILLED, USAGE_NOT_SENT):
         return UNBILLED
     if usage_basis != USAGE_FINAL:
         return UNCONFIRMED
@@ -172,9 +190,12 @@ class Cost:
 class Charge:
     """How a finished turn counts (``billing_class``) and the cost that goes with it.
 
-    The savings ledger freezes this cost and the job and turn views show it, so both
-    always agree. An unbilled turn costs zero at both prices, so its savings are zero.
-    A turn without known token counts has no cost: unpriced, never priced at zero.
+    The savings ledger freezes this charge when the turn finishes and stores it on the
+    turn too (turns.ledger_*), and the job and turn views show the stored one, so both
+    always agree, whatever price table is loaded later. An unbilled turn costs zero at
+    both prices, so its savings are zero. A turn without known token counts has no
+    cost: unpriced, never priced at zero. An unconfirmed turn's cost is an estimate at
+    the requested tier's prices (note ``UNCONFIRMED_ESTIMATE``).
     """
 
     billing: str
@@ -366,11 +387,16 @@ def charge(
         discounted=prices.discounted(provider, tier),
     )
     if billing == UNBILLED:
-        return Charge(UNBILLED, Cost(Decimal(0), Decimal(0), NOT_BILLED))
-    if billing == LEGACY and usage is None:
-        # 1.2 left such a turn out of the savings ledger; the ledger still does.
-        return Charge(LEGACY, Cost(None, None, LEGACY_NOT_COUNTED))
+        note = NOT_SENT if usage_basis == USAGE_NOT_SENT else NOT_BILLED
+        return Charge(UNBILLED, Cost(Decimal(0), Decimal(0), note))
     if usage is None:
         # Billed or possibly billed, with unknown token counts: never confirmed.
         return Charge(UNCONFIRMED, Cost(None, None, COUNT_UNKNOWN))
-    return Charge(billing, prices.cost(provider, model, tier, usage, at))
+    if not usage.parts_fit():
+        # No price follows from counts that contradict each other (PriceTable.cost would
+        # clamp the uncached remainder at zero): unconfirmed, amount unknown.
+        return Charge(UNCONFIRMED, Cost(None, None, COUNTS_CONTRADICT))
+    cost = prices.cost(provider, model, tier, usage, at)
+    if billing == UNCONFIRMED and cost.note is None:
+        cost = Cost(cost.standard_usd, cost.tier_usd, UNCONFIRMED_ESTIMATE)
+    return Charge(billing, cost)

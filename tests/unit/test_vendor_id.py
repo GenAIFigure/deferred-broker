@@ -18,7 +18,13 @@ from deferred_broker.store import Store
 
 BASE = "https://openai.test/v1"
 # A valid id, and a usage block the adapter cannot read (details must be an object).
-UNREADABLE = {"id": "resp_kept", "status": "queued", "usage": {"input_tokens_details": "x"}}
+# A message whose content is not a list: the parser cannot read it. (A malformed usage
+# object no longer serves here: it now makes the usage unknown instead of failing.)
+UNREADABLE = {
+    "id": "resp_kept",
+    "status": "queued",
+    "output": [{"type": "message", "content": 5}],
+}
 COMPLETED = {**fixture("openai/get_completed.json"), "id": "resp_kept"}
 
 
@@ -59,7 +65,7 @@ async def test_an_unreadable_create_answer_keeps_the_id_and_polls_it(make_settin
         assert response.status_code == 202, response.text
         view = response.json()
         assert view["state"] == "queued"
-        assert "could not be parsed (AttributeError)" in view["last_error"]
+        assert "could not be parsed (TypeError)" in view["last_error"]
         assert "reads the status from the vendor" in view["last_error"]
         store: Store = app.state.store
         turn = store.latest_turn(view["id"])

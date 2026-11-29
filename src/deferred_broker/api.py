@@ -23,7 +23,17 @@ from deferred_broker.auth import check_bearer
 from deferred_broker.config import Settings, endpoint_for
 from deferred_broker.logging import get_logger, sanitise
 from deferred_broker.poller import JobLocks, Poller
-from deferred_broker.pricing import USAGE_UNBILLED, PriceTable, charge, money
+from deferred_broker.pricing import (
+    CONFIRMED,
+    COUNTS_CONTRADICT,
+    UNBILLED,
+    USAGE_NOT_SENT,
+    USAGE_UNBILLED,
+    Cost,
+    PriceTable,
+    money,
+)
+from deferred_broker.providers import http as vendor_http
 from deferred_broker.providers.base import (
     Provider,
     ProviderError,
@@ -52,7 +62,6 @@ from deferred_broker.store import (
 )
 from deferred_broker.tiers import (
     NoTierFits,
-    best_effort_decision,
     choose,
     estimate_tokens,
     find_tier,
@@ -134,6 +143,12 @@ class ContinueJob(BaseModel):
     input: str | None = Field(default=None, min_length=1, max_length=1_000_000)
     tool_results: list[ToolResultIn] = Field(default_factory=list, max_length=128)
     max_output_tokens: int | None = Field(default=None, ge=1)
+    # The vendor chains a follow-up on the newest turn it accepted. When an attempt after
+    # that turn failed with an unknown create outcome, the vendor may have accepted that
+    # create on the same predecessor, so a new one could start and bill a second turn.
+    # The broker cannot tell a deliberate retry from a request that raced the failure,
+    # so the caller accepts that risk explicitly; without it the answer is 409.
+    accept_unknown_outcome: bool = False
 
 
 # Helpers
@@ -179,24 +194,73 @@ def _definite_refusal(exc: ProviderError) -> bool:
     return not exc.outcome_unknown and exc.status_code is not None and 400 <= exc.status_code < 500
 
 
+def _started_nothing(exc: ProviderError) -> bool:
+    """The create provably started nothing: the vendor refused it, or it was never sent."""
+    return (exc.not_sent and not exc.outcome_unknown) or _definite_refusal(exc)
+
+
+# How a create without a vendor id that provably started nothing ended
+# (Turn.create_outcome): the vendor refused it, or it was never sent.
+_REFUSED = "refused"
+_NOT_SENT = "not_sent"
+
+
+def _create_outcome(exc: ProviderError) -> str | None:
+    """_REFUSED or _NOT_SENT when ``exc`` proves the create started nothing, else None."""
+    if _definite_refusal(exc):
+        return _REFUSED
+    return _NOT_SENT if _started_nothing(exc) else None
+
+
 def _refusal_basis(exc: ProviderError) -> str | None:
     """The usage_basis of a turn whose create failed with ``exc``.
 
-    A definite refusal started nothing at the vendor, so the turn is unbilled: the
-    savings ledger counts it under unbilled_turns at zero cost, in the transaction that
-    records the failure (Store.update_turn ledgers a turn when finished_at is set). Any
-    other failure may have started and billed the turn: no basis here, and
-    Store.update_turn records it as ``uncounted`` (token counts unknown), so the ledger
-    counts it as unconfirmed with an unknown amount.
+    A create that started nothing at the vendor is not billed: the savings ledger
+    counts it under unbilled_turns at zero cost, in the transaction that records the
+    failure (Store.update_turn ledgers a turn when finished_at is set). A definite
+    refusal is ``unbilled``; a request that was never sent is ``not_sent``, so its cost
+    note says the broker never sent it rather than citing a vendor rule. Any other
+    failure may have started and billed the turn: no basis here, and Store.update_turn
+    records it as ``uncounted`` (token counts unknown), so the ledger counts it as
+    unconfirmed with an unknown amount.
     """
-    return USAGE_UNBILLED if _definite_refusal(exc) else None
+    if _definite_refusal(exc):
+        return USAGE_UNBILLED
+    return USAGE_NOT_SENT if _started_nothing(exc) else None
 
 
-async def _vendor_create(call: Awaitable[TurnHandle]) -> TurnHandle:
+async def _vendor_create(call: Awaitable[TurnHandle], watch: vendor_http.CreateWatch) -> TurnHandle:
+    """Await a vendor create within CREATE_CALL_LIMIT_SECONDS.
+
+    ``watch`` is the ``vendor_http.watch_create()`` the call runs in: when the time limit
+    ends a create whose answer had already named the turn, the error carries that id,
+    so the caller keeps the turn the vendor accepted.
+    """
     try:
         async with asyncio.timeout(CREATE_CALL_LIMIT_SECONDS):
             return await call
     except TimeoutError as exc:
+        if watch.vendor_id is not None:
+            raise ProviderError(
+                f"vendor create answer for vendor id {watch.vendor_id} did not finish "
+                f"within {CREATE_CALL_LIMIT_SECONDS:.0f} s; the vendor accepted the turn, "
+                "its status is unknown",
+                outcome_unknown=True,
+                vendor_id=watch.vendor_id,
+            ) from exc
+        if watch.waiting_to_send:
+            # Every attempt so far was a 429 or never sent: nothing started.
+            if watch.refused:
+                raise ProviderError(
+                    f"vendor create answered HTTP 429 and was not accepted within "
+                    f"{CREATE_CALL_LIMIT_SECONDS:.0f} s; nothing started",
+                    status_code=429,
+                ) from exc
+            raise ProviderError(
+                f"vendor create could not be sent within {CREATE_CALL_LIMIT_SECONDS:.0f} s; "
+                "nothing was sent",
+                not_sent=True,
+            ) from exc
         raise ProviderError(
             f"vendor create did not answer within {CREATE_CALL_LIMIT_SECONDS:.0f} s; "
             "outcome unknown, check the vendor console",
@@ -274,27 +338,61 @@ def _parse_states(values: list[str] | None) -> list[JobState]:
     return states
 
 
+# The cost note of a finished turn whose stored ledger charge is missing or does not
+# match its ledgered flag (see turn_view): an integrity error, not a price.
+LEDGER_CHARGE_MISSING = (
+    "ledger charge missing: this turn's stored record is inconsistent; reconcile the database"
+)
+
+
+def _cost_view(cost: Cost, billing: str | None) -> dict[str, Any]:
+    """A turn's cost as the turn views show it: savings only where /savings has them.
+
+    /savings counts savings from confirmed turns only, and an unbilled turn has zero
+    cost and zero savings. Any other turn (unconfirmed, or still running) shows its
+    cost estimate with its note, and ``savings_usd`` and ``savings_pct`` null: an
+    estimate at the requested tier's prices is not savings.
+    """
+    shown = cost.as_dict()
+    if billing not in (CONFIRMED, UNBILLED):
+        shown["savings_usd"] = None
+        shown["savings_pct"] = None
+    return shown
+
+
 def turn_view(job: Job, turn: Turn, prices: PriceTable) -> dict[str, Any]:
+    """One turn as job detail, the turn history and /continue show it.
+
+    ``cost_basis`` says where ``cost`` comes from: ``ledger`` is the charge the savings
+    ledger added when the turn finished, stored on the turn, so it matches /savings
+    whatever price table is loaded now; ``estimate`` is priced now from the current
+    table (a running turn's usage so far). Savings are shown for confirmed and unbilled
+    turns only (``_cost_view``).
+    """
     cost: dict[str, Any] | None = None
     billing: str | None = None
-    if turn.finished_at is not None:
-        # The class and cost the savings ledger froze for this turn (pricing.charge):
-        # zero for an unbilled outcome, unpriced without known token counts.
-        charged = charge(
-            prices,
-            job.provider,
-            job.model,
-            job.tier,
-            turn.usage,
-            turn.usage_basis,
-            turn.vendor_tier,
-            turn.finished_at,
-        )
-        billing, cost = charged.billing, charged.cost.as_dict()
+    cost_basis: str | None = None
+    if turn.charge is not None:
+        # Zero for an unbilled outcome, unpriced without known token counts, and an
+        # estimate at the requested tier's prices for an unconfirmed turn.
+        billing, cost_basis = turn.charge.billing, "ledger"
+        cost = _cost_view(turn.charge.cost, billing)
+    elif turn.finished_at is not None:
+        # Every finish path ledgers the turn and stores its charge in one transaction,
+        # and the turns CHECK ties the two together, so a finished turn without a
+        # charge breaks that invariant (a restored or hand-edited row). Its charge is
+        # not guessed from the current prices: no class, no cost, no savings.
+        cost = _cost_view(Cost(None, None, LEDGER_CHARGE_MISSING), None)
     elif turn.usage is not None:
         # A turn still running: its usage so far, not counted in the ledger yet.
         at = turn.updated_at
-        cost = prices.cost(job.provider, job.model, job.tier, turn.usage, at).as_dict()
+        running = (
+            prices.cost(job.provider, job.model, job.tier, turn.usage, at)
+            if turn.usage.parts_fit()
+            else Cost(None, None, COUNTS_CONTRADICT)
+        )
+        cost = _cost_view(running, None)
+        cost_basis = "estimate"
     return {
         "seq": turn.seq,
         "vendor_id": turn.vendor_id,
@@ -310,6 +408,7 @@ def turn_view(job: Job, turn: Turn, prices: PriceTable) -> dict[str, Any]:
         "usage_basis": turn.usage_basis,
         "billing": billing,
         "cost": cost,
+        "cost_basis": cost_basis,
         "error": turn.error,
         "overdue": turn.overdue,
         "max_output_tokens": turn.max_output_tokens,
@@ -319,17 +418,11 @@ def turn_view(job: Job, turn: Turn, prices: PriceTable) -> dict[str, Any]:
     }
 
 
-def _shown_decision(prices: PriceTable, job: Job) -> str | None:
-    """The decision job detail shows instead of the stored one, or None to show it as is."""
-    tier = find_tier(prices, job.provider, job.tier)
-    return None if tier is None else best_effort_decision(tier, job.decision_reason)
-
-
 def _worst_case_finish(prices: PriceTable, job: Job) -> str | None:
     """The finish bound, or None when the job's tier has no vendor completion target.
 
     The column is NOT NULL, so a best-effort job stores its submission time; the
-    tier catalogue decides at read time, which also covers jobs from before 1.3.
+    tier catalogue decides at read time.
     """
     tier = find_tier(prices, job.provider, job.tier)
     if tier is None or tier.best_effort:
@@ -352,12 +445,12 @@ def delivery_view(d: DeliveryHead) -> dict[str, Any]:
 def job_view(store: Store, prices: PriceTable, job: Job, now: float) -> dict[str, Any]:
     """Job detail with the latest JOB_VIEW_TURNS turns and JOB_VIEW_DELIVERIES deliveries.
 
-    ``turn_count`` and ``webhook.delivery_count`` give the totals; flags over all turns
-    (overdue, deadline_missed) are computed in SQL, not from the shown turns.
+    ``turn_count`` and ``webhook.delivery_count`` give the totals; ``overdue`` (the latest
+    turn's flag) and ``deadline_missed`` (over every turn the vendor accepted) are computed
+    in SQL, not from the shown turns.
     """
     stats = store.turn_stats(job.id)
     turns = store.recent_turns(job.id, JOB_VIEW_TURNS)
-    shown = _shown_decision(prices, job)
     deliveries = (
         store.delivery_heads(job.id, JOB_VIEW_DELIVERIES, latest=True) if job.webhook_url else []
     )
@@ -369,18 +462,15 @@ def job_view(store: Store, prices: PriceTable, job: Job, now: float) -> dict[str
         "state": job.state.value,
         "overdue": stats.overdue,
         "deadline_missed": deadline_missed_by(job, stats.last_finished_at, now),
-        # A best-effort job stored before 1.3 recorded "plans 0h"; the view words it as
-        # 1.3 does, next to the null worst_case_finish, and keeps the stored text.
-        "decision": shown or job.decision_reason,
-        "recorded_decision": job.decision_reason if shown else None,
+        "decision": job.decision_reason,
         "estimated": job.estimate,
         "deadline": iso(job.deadline),
         "worst_case_finish": _worst_case_finish(prices, job),
         "turns_expected": job.turns_expected,
         "max_output_tokens": job.max_output_tokens,
         "metadata": job.metadata,
-        # Rows stored by 1.2.0 may still hold credentials the submit check now refuses,
-        # or nest deeper than the response serialiser reaches.
+        # Through the submit rules again, so job detail never returns a credential or
+        # fails on depth, whatever a row holds.
         "tools": tools_for_view(job.tools),
         "vendor_options": job.vendor_options,
         "created_at": iso(job.created_at),
@@ -391,7 +481,7 @@ def job_view(store: Store, prices: PriceTable, job: Job, now: float) -> dict[str
         "turn_count": stats.count,
         "webhook": {
             "url": job.webhook_url,
-            # The BROKER_WEBHOOK_ENDPOINTS prefix whose keys sign; null until bound.
+            # The BROKER_WEBHOOK_ENDPOINTS prefix recorded at submit, whose keys sign.
             "endpoint": job.webhook_endpoint,
             # The latest deliveries, oldest first; GET /jobs/{id}/deliveries pages them all.
             "deliveries": [delivery_view(d) for d in deliveries],
@@ -630,45 +720,49 @@ async def submit_job(
     if existing is not None:
         response.status_code = 200
         return job_view(store, prices, existing, now)
-    try:
-        handle = await _vendor_create(provider.submit(turn_request))
-    except ProviderError as exc:
-        failed_at = _clock(request)
-        if exc.vendor_id is not None:
-            # The vendor accepted the turn under this id; only its answer could not be
-            # read. Failing the job would leave a billable vendor job untracked, so the
-            # id is kept and the poller reads the status from the vendor.
+    with vendor_http.watch_create() as watch:
+        try:
+            handle = await _vendor_create(provider.submit(turn_request), watch)
+        except ProviderError as exc:
+            failed_at = _clock(request)
+            if exc.vendor_id is not None:
+                # The vendor accepted the turn under this id; only its answer could not be
+                # read. Failing the job would leave a billable vendor job untracked, so the
+                # id is kept and the poller reads the status from the vendor.
+                with store.transaction():
+                    store.update_turn(turn.id, state=JobState.QUEUED, updated_at=failed_at)
+                    store.set_job_state(job_id, JobState.QUEUED, failed_at)
+                    _start_unparsed_turn(request, turn, exc.vendor_id, exc.message)
+                return job_view(store, prices, _load_job(store, job_id), _clock(request))
+            error = sanitise(exc.message)
+            webhooks: WebhookQueue = request.app.state.webhooks
             with store.transaction():
-                store.update_turn(turn.id, state=JobState.QUEUED, updated_at=failed_at)
-                store.set_job_state(job_id, JobState.QUEUED, failed_at)
-                _start_unparsed_turn(request, turn, exc.vendor_id, exc.message)
-            return job_view(store, prices, _load_job(store, job_id), _clock(request))
-        error = sanitise(exc.message)
-        webhooks: WebhookQueue = request.app.state.webhooks
-        with store.transaction():
-            store.update_turn(
-                turn.id,
-                state=JobState.FAILED,
-                error=error,
-                finished_at=failed_at,
-                updated_at=failed_at,
-                usage_basis=_refusal_basis(exc),
-            )
-            failed = store.set_job_state(job_id, JobState.FAILED, failed_at, error)
-            if _definite_refusal(exc):
-                # The vendor started nothing, so a retry with the same key may submit
-                # again. The failed job stays on record without the key.
-                store.release_idempotency_key(job_id)
-            # The job is final from here: its job.failed event commits with it, built
-            # by the same code as every other final state.
-            webhooks.enqueue(failed, JobState.FAILED, None)
-        raise _vendor_http_error(exc) from exc
-    except BaseException as exc:
-        # The request task was cancelled (the client went away, the server is stopping)
-        # while the create was outstanding. Recorded before the cancellation goes on,
-        # with no await in between, so the write itself cannot be cancelled.
-        _record_interrupted_submit(request, turn, exc)
-        raise
+                store.update_turn(
+                    turn.id,
+                    state=JobState.FAILED,
+                    error=error,
+                    finished_at=failed_at,
+                    updated_at=failed_at,
+                    usage_basis=_refusal_basis(exc),
+                    create_outcome=_create_outcome(exc),
+                )
+                failed = store.set_job_state(job_id, JobState.FAILED, failed_at, error)
+                if _started_nothing(exc):
+                    # The vendor started nothing (it refused, or nothing was sent), so a
+                    # retry with the same key may submit again. The failed job stays on
+                    # record without the key.
+                    store.release_idempotency_key(job_id)
+                # The job is final from here: its job.failed event commits with it, built
+                # by the same code as every other final state.
+                webhooks.enqueue(failed, JobState.FAILED, None)
+            raise _vendor_http_error(exc) from exc
+        except BaseException as exc:
+            # The request task was cancelled (the client went away, the server is
+            # stopping) while the create was outstanding. Recorded before the cancellation
+            # goes on, with no await in between, so the write itself cannot be cancelled.
+            # The watch holds the vendor id when the answer had named it already.
+            _record_interrupted_submit(request, turn, exc, watch)
+            raise
 
     with store.transaction():
         store.update_turn(turn.id, state=JobState.QUEUED)
@@ -722,19 +816,100 @@ def _interrupted(exc: BaseException) -> str:
     return f"the request ended with {type(exc).__name__} before the vendor answered the create"
 
 
-def _record_interrupted_submit(request: Request, turn: Turn, exc: BaseException) -> None:
-    """Fail a first create that a cancelled request left without an answer.
+def _accepted_before_interrupt(exc: BaseException, vendor_id: str) -> str:
+    """The note on a create whose request ended after the answer named the turn."""
+    how = (
+        "the request was cancelled"
+        if isinstance(exc, asyncio.CancelledError)
+        else f"the request ended with {type(exc).__name__}"
+    )
+    return (
+        f"{how} while the vendor's create answer was read; the answer names vendor id "
+        f"{vendor_id}, so the vendor accepted the turn, its status is unknown"
+    )
 
-    Synchronous, called from the except clause before the cancellation goes on. Like
-    any unknown outcome: the job and its turn are failed, job.failed is queued with
-    them, and the Idempotency-Key stays bound, because the vendor may have accepted the
-    create. If the write fails the job stays in submitting, and the startup sweep fails
-    it (``Poller.fail_stale_submits``).
+
+def _nothing_started(watch: vendor_http.CreateWatch) -> str | None:
+    """_REFUSED or _NOT_SENT when a create ended while it waited to send a request.
+
+    That is before its first request (the adapter getting its credentials), or while it
+    waited to try again, which the HTTP layer does only after an attempt that could not
+    have been accepted (a 429, or a request never sent). Nothing started at the vendor.
     """
+    if not watch.waiting_to_send:
+        return None
+    return _REFUSED if watch.refused else _NOT_SENT
+
+
+def _ended_before_sending(exc: BaseException, outcome: str) -> str:
+    """How a create that ended while it waited to send a request ended (no request data)."""
+    how = (
+        "the request was cancelled"
+        if isinstance(exc, asyncio.CancelledError)
+        else f"the request ended with {type(exc).__name__}"
+    )
+    if outcome == _REFUSED:
+        return f"{how} while the broker waited to try the create again after HTTP 429"
+    return f"{how} before a create request reached the vendor"
+
+
+_BASIS = {_REFUSED: USAGE_UNBILLED, _NOT_SENT: USAGE_NOT_SENT}
+
+
+def _keep_interrupted_turn(
+    request: Request, turn: Turn, exc: BaseException, vendor_id: str
+) -> bool:
+    """Record a create whose request ended after its answer named the turn; True if done.
+
+    As for a create answer that could not be read (``_start_unparsed_turn``): the turn
+    and the job are queued, the id is kept and polled at once, and an Idempotency-Key
+    stays with the turn. Synchronous, for the except clauses that run before a
+    cancellation goes on.
+    """
+    store: Store = request.app.state.store
+    now = _clock(request)
+    try:
+        with store.transaction():
+            store.update_turn(turn.id, state=JobState.QUEUED, updated_at=now)
+            store.set_job_state(turn.job_id, JobState.QUEUED, now)
+            _start_unparsed_turn(
+                request, turn, vendor_id, _accepted_before_interrupt(exc, vendor_id)
+            )
+    except Exception:
+        log.exception(
+            "could not record an interrupted create the vendor accepted",
+            extra={"job_id": turn.job_id, "turn_id": turn.id, "vendor_id": vendor_id},
+        )
+        return False
+    return True
+
+
+def _record_interrupted_submit(
+    request: Request, turn: Turn, exc: BaseException, watch: vendor_http.CreateWatch
+) -> None:
+    """Record a first create that a cancelled request left without an answer.
+
+    Synchronous, called from the except clause before the cancellation goes on. When the
+    vendor's answer had already named the turn (``watch.vendor_id``), the turn is kept
+    under that id (``_keep_interrupted_turn``). When the create was waiting to try again
+    (``_nothing_started``), it started nothing: the job and its turn are failed at zero
+    cost and the Idempotency-Key is released, as for a refusal or a create never sent.
+    Otherwise, like any unknown outcome: the job and its turn are failed, and the key
+    stays bound, because the vendor may have accepted the create. job.failed is queued
+    with a failed job. If the write fails the job stays in submitting, and the startup
+    sweep fails it (``Poller.fail_stale_submits``).
+    """
+    vendor_id = watch.vendor_id
+    if vendor_id is not None and _keep_interrupted_turn(request, turn, exc, vendor_id):
+        return
     store: Store = request.app.state.store
     webhooks: WebhookQueue = request.app.state.webhooks
     failed_at = _clock(request)
-    error = sanitise(f"{_interrupted(exc)}; outcome unknown, check the vendor console")
+    outcome = _nothing_started(watch)
+    if outcome is None:
+        error = sanitise(f"{_interrupted(exc)}; outcome unknown, check the vendor console")
+    else:
+        error = sanitise(f"{_ended_before_sending(exc, outcome)}, so it started nothing")
     try:
         with store.transaction():
             store.update_turn(
@@ -743,8 +918,12 @@ def _record_interrupted_submit(request: Request, turn: Turn, exc: BaseException)
                 error=error,
                 finished_at=failed_at,
                 updated_at=failed_at,
+                usage_basis=None if outcome is None else _BASIS[outcome],
+                create_outcome=outcome,
             )
             failed = store.set_job_state(turn.job_id, JobState.FAILED, failed_at, error)
+            if outcome is not None:
+                store.release_idempotency_key(turn.job_id)
             webhooks.enqueue(failed, JobState.FAILED, None)
     except Exception:
         log.exception(
@@ -753,20 +932,31 @@ def _record_interrupted_submit(request: Request, turn: Turn, exc: BaseException)
         )
 
 
-def _record_interrupted_followup(request: Request, turn: Turn, exc: BaseException) -> None:
-    """Fail a follow-up create that a cancelled request left without an answer.
+def _record_interrupted_followup(
+    request: Request, turn: Turn, exc: BaseException, watch: vendor_http.CreateWatch
+) -> None:
+    """Record a follow-up create that a cancelled request left without an answer.
 
     Synchronous, called from the except clause while the job's lock is still held and
     before the cancellation goes on: the lock must never be free while the reservation
     says submitting, or the next continuation calls the vendor again on the same
-    predecessor. The turn and the job's last_error get the outcome unknown note, as for
-    a create that timed out. If the write fails the turn stays in submitting:
-    ``_continue`` refuses a continuation after it and the startup sweep fails it.
+    predecessor. When the vendor's answer had already named the turn
+    (``watch.vendor_id``), the turn is kept under that id (``_keep_interrupted_turn``).
+    When the create was waiting to try again (``_nothing_started``), it started nothing:
+    recorded at zero cost as refused or not sent, so a continuation after it needs no
+    accept_unknown_outcome. Otherwise the turn and the job's last_error get the outcome
+    unknown record, as for a create that timed out. If the write fails the turn stays in
+    submitting: ``_continue`` refuses a continuation after it and the startup sweep
+    fails it.
     """
+    vendor_id = watch.vendor_id
+    if vendor_id is not None and _keep_interrupted_turn(request, turn, exc, vendor_id):
+        return
     store: Store = request.app.state.store
     failed_at = _clock(request)
-    note = _failed_followup_note(turn.seq, refused=False)
-    error = sanitise(f"{note}; {_interrupted(exc)}")
+    outcome = _nothing_started(watch)
+    how = _interrupted(exc) if outcome is None else _ended_before_sending(exc, outcome)
+    error = sanitise(f"{_followup_record(turn.seq, outcome)}; {how}")
     try:
         with store.transaction():
             store.update_turn(
@@ -775,6 +965,8 @@ def _record_interrupted_followup(request: Request, turn: Turn, exc: BaseExceptio
                 error=error,
                 finished_at=failed_at,
                 updated_at=failed_at,
+                usage_basis=None if outcome is None else _BASIS[outcome],
+                create_outcome=outcome,
             )
             store.set_job_error(turn.job_id, error, failed_at)
     except Exception:
@@ -886,35 +1078,44 @@ async def _cancel(job_id: str, request: Request) -> dict[str, Any]:
     provider = providers.get(job.provider)
     if provider is None:
         raise HTTPException(409, f"provider {job.provider} is not configured")
+    poller: Poller = request.app.state.poller
     try:
         async with asyncio.timeout(CANCEL_CALL_LIMIT_SECONDS):
             status = await provider.cancel(turn.vendor_id)
     except TimeoutError as exc:
+        # No answer: the vendor said nothing about the turn, so no run changes
+        # (poller.count_cancel).
         raise HTTPException(
             502,
             f"vendor cancel did not answer within {CANCEL_CALL_LIMIT_SECONDS:.0f} s; the job "
             "is unchanged and the poller records the outcome if the vendor cancelled it",
         ) from exc
     except ProviderError as exc:
+        # Only what the answer shows about the turn's existence counts (poller.count_cancel):
+        # a 404 adds to the turn's run of 404 answers, an oversized 200 ends it, and a
+        # failed call changes nothing.
+        poller.count_cancel_answer(turn.id, None, exc)
         if exc.status_code is not None and 400 <= exc.status_code < 500:
             raise HTTPException(409, f"vendor refused the cancel: {exc.message}") from exc
         raise HTTPException(502, exc.message) from exc
-    poller: Poller = request.app.state.poller
     fresh = store.get_turn(turn.id)
     if fresh is None or fresh.state not in CANCELLABLE:
         # The poller recorded an outcome while the cancel was in flight.
         return job_view(store, prices, _load_job(store, job_id), _clock(request))
-    if status.state in (JobState.QUEUED, JobState.IN_PROGRESS):
-        # Accepted but not final yet: the poller follows it to the outcome. An inbound
-        # event that came in during the cancel asked for a fetch now; schedule keeps that
-        # earlier time instead of the backoff (Poller.schedule).
-        now = _clock(request)
-        with store.transaction():
+    with store.transaction():
+        # A status the vendor answered for this vendor id: it still has the turn, so its
+        # run of 404 answers ends (poller.count_cancel). Written with the outcome below.
+        poller.count_cancel_answer(turn.id, status, None)
+        if status.state in (JobState.QUEUED, JobState.IN_PROGRESS):
+            # Accepted but not final yet: the poller follows it to the outcome. An
+            # inbound event that came in during the cancel asked for a fetch now;
+            # schedule keeps that earlier time instead of the backoff (Poller.schedule).
+            now = _clock(request)
             store.update_turn(turn.id, state=JobState.CANCELLING, updated_at=now)
             store.set_job_state(job_id, JobState.CANCELLING, now)
             poller.schedule(fresh, provider)
-    else:
-        poller.apply(fresh, status)
+        else:
+            poller.apply(fresh, status)
     return job_view(store, prices, _load_job(store, job_id), _clock(request))
 
 
@@ -928,12 +1129,57 @@ async def continue_job(
 ) -> dict[str, Any]:
     if idempotency_key is not None and not 1 <= len(idempotency_key) <= IDEMPOTENCY_KEY_MAX:
         raise HTTPException(422, f"Idempotency-Key must be 1 to {IDEMPOTENCY_KEY_MAX} chars")
-    _load_job(request.app.state.store, job_id)
+    store: Store = request.app.state.store
+    _load_job(store, job_id)
     # Serialised per job: a second continue waits for the first. With the same
     # Idempotency-Key it then answers with the first one's result; otherwise its
-    # after_turn is no longer the latest turn and it gets 409.
+    # after_turn is no longer the latest turn and it gets 409. A new continuation is
+    # checked before it waits as well (no await between this check and the wait).
+    _refuse_unseen_predecessor(store, job_id, body.after_turn, idempotency_key)
     async with _locks(request).hold(job_id):
         return await _continue(job_id, body, request, response, idempotency_key)
+
+
+def _refuse_unseen_predecessor(
+    store: Store, job_id: str, after_turn: int, idempotency_key: str | None
+) -> None:
+    """409 before the lock wait for a new continuation after a turn it cannot have seen.
+
+    The named turn must be the latest turn and have left submitting when the request
+    comes in. Otherwise the caller has not seen that turn's create outcome, and waiting
+    would let the request chain after it anyway: when the request holding the lock is
+    cancelled, the turn is recorded failed with an unknown outcome, and a waiter would
+    then create its turn on the same vendor predecessor, a second create the vendor may
+    bill. Once this check passes its facts stay true (seqs only grow, no turn returns to
+    submitting), and ``_continue`` checks the same again under the lock. A repeat of a
+    reserved Idempotency-Key is not checked here: it waits and answers with the reserved
+    turn without a vendor call (``_replay_continue``).
+    """
+    if idempotency_key is not None:
+        reserved = store.turn_by_idempotency_key(job_id, idempotency_key)
+        if reserved is not None:
+            return
+    last = store.latest_turn(job_id)
+    if last is not None:
+        _check_after_turn(after_turn, last)
+
+
+def _check_after_turn(after_turn: int, last: Turn) -> None:
+    """409 unless ``after_turn`` names ``last``, the latest turn, and it left submitting."""
+    if after_turn != last.seq:
+        raise HTTPException(
+            409,
+            f"after_turn {after_turn} is not the latest turn of this job: the latest is turn "
+            f"{last.seq} ({last.state.value}); read the job, and send after_turn {last.seq} "
+            "to continue after it",
+        )
+    if last.state is JobState.SUBMITTING:
+        # The latest turn has no outcome for its vendor create: the first turn while
+        # POST /jobs waits for the vendor, or a follow-up whose create is in flight or
+        # whose interrupted create could not be recorded. The vendor may have accepted
+        # it, so a turn after it would chain on the same predecessor again and could bill
+        # twice.
+        raise HTTPException(409, _still_submitting(last.seq))
 
 
 def _continue_digest(body: ContinueJob) -> str:
@@ -972,20 +1218,21 @@ def _replay_continue(
     if reserved.vendor_id is None:
         # Answering 200 here would show the job in its earlier state, as if this
         # continuation had worked; say what happened to it instead. No vendor id only
-        # means the broker recorded none: unless the vendor refused the turn, it may
-        # have started and billed it, so the answer must not say it did not.
-        refused = (reserved.error or "").startswith(_refused_note_start(reserved.seq))
-        outcome = (
-            "which the vendor refused, so it started nothing"
-            if refused
-            else f"which ended {reserved.state.value} without a vendor id the broker could "
-            "record; the vendor may have started and billed it"
+        # means the broker recorded none: unless the turn provably started nothing, it
+        # may have started and billed it, so the answer must not say it did not.
+        outcome = _STARTED_NOTHING.get(
+            reserved.create_outcome or "",
+            f"which ended {reserved.state.value} without a vendor id the broker could "
+            "record; the vendor may have started and billed it",
         )
+        # The reserved turn is described as it ended, from its record; the one
+        # instruction follows from the job as it is now, which later attempts may have
+        # changed either way.
         raise HTTPException(
             409,
             f"the continuation with this Idempotency-Key is turn {reserved.seq}, {outcome} "
-            f"({reserved.error or 'no detail'}); nothing was sent again. To continue, "
-            f"send after_turn {last.seq} with a new Idempotency-Key",
+            f"({_recorded_detail(reserved)}); nothing was sent again. "
+            f"{_next_step(store, job, last)}",
         )
     response.status_code = 200
     return _continuation_view(store, prices, job, reserved, now)
@@ -1019,19 +1266,96 @@ def _still_submitting(seq: int) -> str:
     )
 
 
-def _refused_note_start(seq: int) -> str:
-    # The stored error of a refused follow-up starts with this; _replay_continue reads it.
-    return f"the vendor refused turn {seq}, so it started nothing"
+# A replayed turn that started nothing, described by its create_outcome.
+_STARTED_NOTHING = {
+    _REFUSED: "which the vendor refused, so it started nothing",
+    _NOT_SENT: "which was not sent to the vendor, so it started nothing",
+}
 
 
-def _failed_followup_note(seq: int, refused: bool) -> str:
-    if refused:
-        return f"{_refused_note_start(seq)}; to continue, send after_turn {seq}"
+def _followup_record(seq: int, outcome: str | None) -> str:
+    """What happened to a follow-up create without a vendor id, as its turn and job keep it.
+
+    ``outcome`` is the turn's create_outcome; None is an outcome that may have started
+    and billed the turn. A record only: how to continue depends on later attempts, so
+    no instruction is stored; each answer that sends nothing derives one from the job as
+    it is (``_next_step``), and a failing request ends with ``_followup_instruction``.
+    """
+    if outcome == _REFUSED:
+        return f"the vendor refused turn {seq}, so it started nothing"
+    if outcome == _NOT_SENT:
+        return f"turn {seq} was not sent to the vendor, so it started nothing"
     return (
         f"the outcome of turn {seq} is unknown: the vendor may have started and billed it, "
-        "but the broker does not track it; check the vendor console, and to continue "
-        f"anyway send after_turn {seq}"
+        "but the broker does not track it; check the vendor console"
     )
+
+
+def _recorded_detail(turn: Turn) -> str:
+    """The stored error of a failed follow-up after its record (the vendor answer, or how
+    the request ended), so a replay does not repeat the outcome it describes itself."""
+    error = turn.error or ""
+    head = f"{_followup_record(turn.seq, turn.create_outcome)}; "
+    if error.startswith(head):
+        error = error[len(head) :]
+    return error or "no detail"
+
+
+def _unknown_outcome_after(store: Store, job_id: str, previous: Turn) -> Turn | None:
+    """The first turn after ``previous`` whose vendor create has an unknown outcome.
+
+    ``previous`` is the newest turn the vendor accepted, so every later turn is an
+    attempt without a vendor id that a new continuation skips over. Only a turn whose
+    ``create_outcome`` records that it started nothing is passed; every other one,
+    whatever its error text, fails closed. One indexed lookup, so the cost does not grow
+    with the attempts on record (Store.first_unknown_create_after).
+    """
+    return store.first_unknown_create_after(job_id, previous.seq)
+
+
+def _unknown_outcome_skipped(skipped: Turn, previous: Turn) -> str:
+    return (
+        f"turn {skipped.seq} failed with an unknown create outcome: the vendor may have "
+        f"accepted it as a follow-up of turn {previous.seq}, and this continuation is sent "
+        f"after turn {previous.seq} as well, so it could start and bill a second vendor "
+        "turn; check the vendor console, and to continue anyway send accept_unknown_outcome "
+        "true"
+    )
+
+
+def _next_step(store: Store, job: Job, last: Turn) -> str:
+    """How to continue the job now, for an answer that sent nothing.
+
+    Derived from the job as it is, not from the turn the answer is about: the consent
+    is asked for exactly when a new continuation would skip an attempt with an unknown
+    create outcome after the newest turn the vendor accepted (``_continue``).
+    """
+    if last.state is JobState.SUBMITTING:
+        return f"Turn {last.seq} is still submitting; read the job again later"
+    previous = store.latest_vendor_turn(job.id)
+    if job.state not in CONTINUABLE or previous is None:
+        return f"The job is {job.state.value} now; read it again before you continue"
+    skipped = _unknown_outcome_after(store, job.id, previous)
+    consent = (
+        ""
+        if skipped is None
+        else f" and accept_unknown_outcome true (turn {skipped.seq} has an unknown create outcome)"
+    )
+    return f"To continue, send after_turn {last.seq} with a new Idempotency-Key{consent}"
+
+
+def _followup_instruction(seq: int, outcome: str | None, *, consent: bool) -> str:
+    """How to continue after follow-up ``seq`` failed, for the answer of that request.
+
+    True when it is sent, because the failed turn is then the latest; never stored.
+    ``consent``: a continuation after this turn needs accept_unknown_outcome, because an
+    attempt it would skip has an unknown create outcome (always so when this turn's own
+    outcome is unknown, ``outcome`` None).
+    """
+    if outcome is None:
+        return f"to continue anyway, send after_turn {seq} with accept_unknown_outcome true"
+    accept = " with accept_unknown_outcome true" if consent else ""
+    return f"to continue, send after_turn {seq}{accept}"
 
 
 def _resume_max_output(settings: Settings, job: Job, previous: Turn, requested: int | None) -> int:
@@ -1114,33 +1438,28 @@ async def _continue(
             return _replay_continue(
                 store, prices, job, reserved, last, digest, response, _clock(request)
             )
-    if body.after_turn != last.seq:
-        raise HTTPException(
-            409,
-            f"after_turn {body.after_turn} is not the latest turn of this job: the latest "
-            f"is turn {last.seq} ({last.state.value}); read the job, and send after_turn "
-            f"{last.seq} to continue after it",
-        )
-    if last.state is JobState.SUBMITTING:
-        # The latest turn has no outcome for its vendor create: the first turn while
-        # POST /jobs waits for the vendor, or a follow-up whose interrupted create could
-        # not be recorded. The vendor may have accepted it, so a turn after it would
-        # chain on the same predecessor again and could bill twice.
-        raise HTTPException(409, _still_submitting(last.seq))
+    # Checked before the wait too (_refuse_unseen_predecessor); the latest turn may have
+    # changed while the request waited.
+    _check_after_turn(body.after_turn, last)
     # The vendor chains on the newest turn it accepted; a failed attempt has no vendor id.
     previous = store.latest_vendor_turn(job_id)
     if job.state not in CONTINUABLE or previous is None or previous.vendor_id is None:
         raise HTTPException(409, f"cannot continue a job in state {job.state.value}")
+    skipped = _unknown_outcome_after(store, job_id, previous)
+    if skipped is not None and not body.accept_unknown_outcome:
+        # Checked under the lock, against what is recorded now: a request that named the
+        # failed attempt because it raced its failure cannot be told from a deliberate
+        # retry, and the vendor may already run that attempt, so money fails closed.
+        raise HTTPException(409, _unknown_outcome_skipped(skipped, previous))
     if job.tools_redacted:
-        # Follow-ups resend the stored tools. After the version 7 sweep they lack the
-        # removed credentials or carry the REDACTED placeholder, which must never reach
-        # the vendor or a tool server as if it were a credential. Checked before the
-        # reservation, so nothing is recorded or sent.
+        # Follow-ups resend the stored tools. A row marked as rewritten (no path of this
+        # release marks one) may lack credentials or carry the REDACTED placeholder,
+        # which must never reach the vendor or a tool server as if it were a credential.
+        # Checked before the reservation, so nothing is recorded or sent.
         raise HTTPException(
             409,
-            "cannot continue this job: the broker rewrote its stored tool declarations when "
-            "it upgraded the database (it removed credentials, or declarations nested too "
-            "deep to keep), so a follow-up would not send the declarations the job started "
+            "cannot continue this job: its stored tool declarations are marked as "
+            "rewritten, so a follow-up would not send the declarations the job started "
             "with; submit a new job",
         )
     provider = providers.get(job.provider)
@@ -1199,47 +1518,60 @@ async def _continue(
             )
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=404, detail="job not found") from None
-    try:
-        handle = await _vendor_create(provider.continue_(previous.vendor_id, turn_request))
-    except ProviderError as exc:
-        failed_at = _clock(request)
-        if exc.vendor_id is not None:
-            # Accepted under this id, answer unreadable: keep the id, poll for the status.
+    with vendor_http.watch_create() as watch:
+        try:
+            handle = await _vendor_create(
+                provider.continue_(previous.vendor_id, turn_request), watch
+            )
+        except ProviderError as exc:
+            failed_at = _clock(request)
+            if exc.vendor_id is not None:
+                # Accepted under this id, answer unreadable: keep the id, poll for the status.
+                with store.transaction():
+                    store.update_turn(turn.id, state=JobState.QUEUED, updated_at=failed_at)
+                    store.set_job_state(job_id, JobState.QUEUED, failed_at)
+                    _start_unparsed_turn(request, turn, exc.vendor_id, exc.message)
+                return _continuation_view(
+                    store, prices, _load_job(store, job_id), turn, _clock(request)
+                )
+            # The job keeps its state. The failed attempt stays on record as its latest
+            # turn, so a retry that still names the old after_turn gets 409: whether to
+            # continue after an attempt the vendor may have started is the caller's
+            # decision. The record says what happened (create_outcome and the error);
+            # how to continue is said in this answer only, and a continuation after
+            # this turn still skips the unknown attempt this request accepted, if any.
+            outcome = _create_outcome(exc)
+            error = sanitise(f"{_followup_record(turn.seq, outcome)}; vendor answer: {exc.message}")
             with store.transaction():
-                store.update_turn(turn.id, state=JobState.QUEUED, updated_at=failed_at)
-                store.set_job_state(job_id, JobState.QUEUED, failed_at)
-                _start_unparsed_turn(request, turn, exc.vendor_id, exc.message)
-            return _continuation_view(
-                store, prices, _load_job(store, job_id), turn, _clock(request)
+                store.update_turn(
+                    turn.id,
+                    state=JobState.FAILED,
+                    error=error,
+                    finished_at=failed_at,
+                    updated_at=failed_at,
+                    usage_basis=_refusal_basis(exc),
+                    create_outcome=outcome,
+                )
+                # With the turn: the purge goes by the job's updated_at, so an old
+                # completed job cannot be purged with this fresh record right after the
+                # lock is free.
+                store.set_job_error(job_id, error, failed_at)
+            http_error = _vendor_http_error(exc)
+            instruction = _followup_instruction(turn.seq, outcome, consent=skipped is not None)
+            http_error.detail = (
+                f"{http_error.detail}; {_followup_record(turn.seq, outcome)}; {instruction}"
             )
-        # The job keeps its state. The failed attempt stays on record as its latest turn,
-        # so a retry that still names the old after_turn gets 409: whether to continue
-        # after an attempt the vendor may have started is the caller's decision.
-        note = _failed_followup_note(turn.seq, _definite_refusal(exc))
-        error = sanitise(f"{note}; vendor answer: {exc.message}")
-        with store.transaction():
-            store.update_turn(
-                turn.id,
-                state=JobState.FAILED,
-                error=error,
-                finished_at=failed_at,
-                updated_at=failed_at,
-                usage_basis=_refusal_basis(exc),
-            )
-            # With the turn: the purge goes by the job's updated_at, so an old completed
-            # job cannot be purged with this fresh record right after the lock is free.
-            store.set_job_error(job_id, error, failed_at)
-        http_error = _vendor_http_error(exc)
-        http_error.detail = f"{http_error.detail}; {note}"
-        raise http_error from exc
-    except BaseException as exc:
-        # The request task was cancelled (the client went away, the server is stopping)
-        # while the create was outstanding. Recorded here, synchronously and while the
-        # lock is still held, before the cancellation goes on (no await, so the write
-        # itself cannot be cancelled). Before, the lock was released with this turn in
-        # submitting and the next continuation called the vendor again.
-        _record_interrupted_followup(request, turn, exc)
-        raise
+            raise http_error from exc
+        except BaseException as exc:
+            # The request task was cancelled (the client went away, the server is
+            # stopping) while the create was outstanding. Recorded here, synchronously
+            # and while the lock is still held, before the cancellation goes on (no
+            # await, so the write itself cannot be cancelled). Before, the lock was
+            # released with this turn in submitting and the next continuation called
+            # the vendor again. The watch holds the vendor id when the answer had named
+            # it already.
+            _record_interrupted_followup(request, turn, exc, watch)
+            raise
 
     now = _clock(request)
     with store.transaction():
@@ -1251,6 +1583,22 @@ async def _continue(
 
 @router.get("/savings")
 async def savings(request: Request, since: AwareDatetime | None = None) -> dict[str, Any]:
+    """List-price savings from the savings ledger, per provider and tier.
+
+    ``totals`` holds confirmed usage only: jobs, turns, tokens, ``standard_cost_usd``,
+    ``actual_cost_usd`` and ``savings_usd``, each turn frozen at the price in force
+    when it finished.
+
+    ``unconfirmed`` lists the turns kept out of the totals: ``unconfirmed_turns``,
+    ``unknown_amount_turns`` (of those, the turns without token counts or without a
+    price) and ``unbilled_turns`` (outcomes the vendor documents as not billed, and
+    creates the broker never sent, at zero cost). ``partial_estimate_standard_usd`` and
+    ``partial_estimate_requested_tier_usd`` are a partial sum of estimates at
+    requested-tier prices: each unconfirmed turn with known token counts is priced at
+    the requested tier (the broker tier the job asked for), whatever tier the vendor
+    names, and turns of unknown amount add nothing. They are no bound in either
+    direction, not amounts owed and not savings.
+    """
     _, store, _, prices = _state(request)
     start = since.timestamp() if since is not None else None
     # The ledger keeps one row per UTC day, so ``since`` counts from the start of its day.
@@ -1274,14 +1622,18 @@ async def savings(request: Request, since: AwareDatetime | None = None) -> dict[
             "at the vendor tier the broker tier is priced at. A response that names another "
             "tier is unconfirmed on every tier. A tier without a discount (OpenAI soonest, "
             "Google standard) is also confirmed from a response that names no tier. Other "
-            "turns are listed under unconfirmed, with their money apart: an OpenAI failed "
-            "or cancelled response, a response without complete token counts (unpriced), "
-            "or interim or partial usage. unknown_amount_turns counts the unconfirmed turns "
-            "whose amount is unknown (no token counts or no price): the unconfirmed money "
-            "sums the known amounts only, so it is a lower bound when that count is not "
-            "zero. Outcomes the vendor documents as not billed count as unbilled turns at "
-            "zero cost; turns recorded before version 1.3 are counted as 1.2 counted them, "
-            "and those without token counts are not counted."
+            "turns are listed under unconfirmed: an OpenAI failed or cancelled response, a "
+            "Google cancelled interaction or a Google failure whose response does not name "
+            "the Deferred tier, a response without complete token counts (unpriced), or "
+            "interim or partial usage. unknown_amount_turns counts the unconfirmed turns "
+            "whose amount is unknown (no token counts or no price). The unconfirmed money "
+            "(partial_estimate_standard_usd, partial_estimate_requested_tier_usd) is a "
+            "partial sum of estimates at requested-tier prices: each unconfirmed turn with "
+            "known token counts is priced at the requested tier, whatever tier the vendor "
+            "names, and turns of unknown amount add nothing, so it is no bound in either "
+            "direction and not savings. Outcomes the vendor documents as not billed, and "
+            "creates the broker never sent to the vendor, count as unbilled turns at zero "
+            "cost."
         ),
         "totals": totals,
         "unconfirmed": unconfirmed,
@@ -1311,12 +1663,18 @@ def _sum_unconfirmed(entries: list[LedgerEntry]) -> list[dict[str, Any]]:
 
     ``unconfirmed_turns``: usage from a nonterminal response (the turn ended without a
     final one), from a failure with some billed work of unknown amount, from an outcome
-    whose billing the vendor does not document (OpenAI failed or cancelled), without
-    complete token counts (no money), or at a vendor tier other than the one priced.
-    Their costs are at the broker tier's prices and are not savings.
+    whose billing the vendor does not document (OpenAI failed or cancelled, Google
+    cancelled, a Google failure outside the Deferred tier), without complete token
+    counts (no money), or at a vendor tier other than the one priced.
     ``unknown_amount_turns``: of those, the turns whose amount is unknown (no token
-    counts, or no price); the money sums the known amounts only.
-    ``unbilled_turns``: outcomes the vendor documents as not billed.
+    counts, or no price).
+    ``partial_estimate_standard_usd`` and ``partial_estimate_requested_tier_usd``: a
+    partial sum of estimates at requested-tier prices. Each unconfirmed turn with known
+    counts is priced at the broker tier the job requested, whatever tier the vendor
+    names, and turns of unknown amount add nothing, so the sums are no bound in either
+    direction and not savings.
+    ``unbilled_turns``: outcomes the vendor documents as not billed, and creates the
+    broker never sent (``usage_basis`` ``not_sent``).
     """
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in entries:
@@ -1344,8 +1702,8 @@ def _sum_unconfirmed(entries: list[LedgerEntry]) -> list[dict[str, Any]]:
             "unconfirmed_turns": group["unconfirmed"],
             "unknown_amount_turns": group["unknown"],
             "unbilled_turns": group["unbilled"],
-            "unconfirmed_standard_cost_usd": money(group["standard"]),
-            "unconfirmed_tier_cost_usd": money(group["actual"]),
+            "partial_estimate_standard_usd": money(group["standard"]),
+            "partial_estimate_requested_tier_usd": money(group["actual"]),
         }
         for (provider_name, tier_name), group in sorted(groups.items())
     ]
@@ -1355,7 +1713,7 @@ def _sum_confirmed(entries: list[LedgerEntry]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in entries:
         if not entry.turns:
-            # A bucket that holds only unconfirmed or unbilled turns (version 6 on).
+            # A bucket that holds only unconfirmed or unbilled turns.
             continue
         group = groups.setdefault(
             (entry.provider, entry.tier),

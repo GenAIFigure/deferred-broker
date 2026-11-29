@@ -239,9 +239,14 @@ def test_purge_oldest_first_and_keep_going_stops_the_loop(tmp_path):
 def test_an_unledgered_billed_turn_is_ledgered_before_the_purge(tmp_path):
     store = Store(str(tmp_path / "db.sqlite"))
     add_job(store, "job_raw", JobState.COMPLETED)
-    # Written around update_turn, so the ledger has not seen it.
+    # Written around update_turn, so the ledger has not seen it; final usage at the
+    # priced vendor tier, as the poller records it.
     usage = json.dumps(asdict(Usage(input_tokens=1000, output_tokens=500)))
-    store._conn.execute("UPDATE turns SET usage = ?, finished_at = 5.0", (usage,))
+    store._conn.execute(
+        """UPDATE turns SET usage = ?, finished_at = 5.0, usage_basis = 'final',
+           vendor_tier = '2h'""",
+        (usage,),
+    )
     assert store.ledger_entries() == []
     assert store.purge_finished(cutoff=NOW, batch=10) == 1
     (entry,) = store.ledger_entries()

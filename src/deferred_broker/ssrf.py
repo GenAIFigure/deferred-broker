@@ -27,7 +27,7 @@ from urllib.parse import unquote, urlsplit
 import httpcore
 import httpx
 
-from deferred_broker.config import ENCODED_SEPARATOR, Settings
+from deferred_broker.config import ENCODED_SEPARATOR, Settings, path_problem
 from deferred_broker.logging import get_logger
 
 log = get_logger(__name__)
@@ -191,6 +191,12 @@ def check_shape(url: str, settings: Settings) -> Target:
         raise WebhookURLError(
             "webhook_url must not contain an encoded slash or backslash (%2F, %5C) in its path"
         )
+    # Likewise a receiver decodes "/%61pp" to "/app" and "/%5B" to "/[" before routing,
+    # so every byte must have one accepted spelling, or a delivery matched to one
+    # endpoint could be routed to a path another endpoint owns (config.path_problem).
+    problem = path_problem(parts.path)
+    if problem is not None:
+        raise WebhookURLError(f"webhook_url {problem}")
     port = port or (443 if scheme == "https" else 80)
     allowed = settings.webhook_allowed_ports
     if allowed is not None and port not in allowed:
@@ -242,14 +248,17 @@ class SubmitResolver:
             ) from None
         lookup = asyncio.ensure_future(self._resolver(host, port))
         lookup.add_done_callback(self._release)
-        try:
-            async with asyncio.timeout_at(deadline):
-                return await asyncio.shield(lookup)
-        except TimeoutError:
+        # asyncio.wait neither cancels the lookup at the deadline nor when the caller is
+        # cancelled, so the lookup keeps its slot until it ends. asyncio.shield did the
+        # same, but on Python 3.14 it reports a lookup that fails after its caller left
+        # to the loop's exception handler.
+        done, _ = await asyncio.wait({lookup}, timeout=max(0.0, deadline - loop.time()))
+        if lookup not in done:
             raise ResolveTimeout(
                 f"{host!r} did not resolve within BROKER_WEBHOOK_DNS_TIMEOUT_SECONDS "
                 f"({self._timeout:g} s); retry later"
-            ) from None
+            )
+        return lookup.result()
 
     def _release(self, lookup: asyncio.Future[list[str]]) -> None:
         self._slots.release()

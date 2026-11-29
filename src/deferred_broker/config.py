@@ -7,10 +7,11 @@ import binascii
 import json
 import os
 import re
+import string
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from pydantic import (
@@ -25,6 +26,9 @@ from pydantic import (
 
 WHSEC_PREFIX = "whsec_"
 ENDPOINTS_VAR = "BROKER_WEBHOOK_ENDPOINTS"
+# The largest integer SQLite stores. An integer setting above it would start and then
+# fail every write that binds it (BROKER_MAX_OUTPUT_TOKENS is stored with each turn).
+SQLITE_MAX_INTEGER = 2**63 - 1
 # Limits of the endpoint registry. Key sizes follow Standard Webhooks ("between 24 bytes
 # and 64 bytes"); several keys per endpoint exist for rotation only.
 MAX_WEBHOOK_ENDPOINTS = 64
@@ -58,6 +62,55 @@ class WebhookEndpoint:
 # A percent-encoded "/" or "\\" in any case. A receiver or proxy may decode one into a
 # path separator, so a URL holding one is never matched to an endpoint.
 ENCODED_SEPARATOR = re.compile(r"%(2f|5c)", re.IGNORECASE)
+# Characters RFC 3986 (section 3.3) allows literally in a path segment: unreserved,
+# sub-delims, ":" and "@". A receiver decodes a path once before routing, so a byte
+# with two accepted spellings ("/%61pp" and "/app", "/%5B" and "/[") would reach one
+# route while the broker compared two different paths, and an event queued under one
+# registration could reach another receiver. Each byte therefore has one accepted
+# spelling: these characters literally, every other byte percent-encoded, the hex
+# digits in either case (compared case-insensitively, RFC 3986 section 6.2.2.1).
+PATH_LITERALS = frozenset(string.ascii_letters + string.digits + "-._~!$&'()*+,;=:@")
+_HEX_DIGITS = frozenset(string.hexdigits)
+_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def path_problem(path: str) -> str | None:
+    """Why ``path`` (without query or fragment) is refused, or None.
+
+    Refused: a literal character other than ``/`` and ``PATH_LITERALS`` (brackets,
+    spaces, non-ASCII and the like; percent-encode it), a percent-encoding of one of
+    ``PATH_LITERALS`` (write it literally), an encoded slash or backslash, a ``%``
+    that does not start a percent-encoding, and an empty segment (``//``, which a
+    proxy may merge into one slash). The text names one character, never the path.
+    """
+    if "//" in path:
+        return "must not contain an empty path segment (//)"
+    i = 0
+    while i < len(path):
+        char = path[i]
+        if char == "%":
+            digits = path[i + 1 : i + 3]
+            if len(digits) < 2 or not set(digits) <= _HEX_DIGITS:
+                return "must not contain a % that does not start a percent-encoding (%XX)"
+            decoded = chr(int(digits, 16))
+            if decoded in "/\\":
+                return "must not contain an encoded slash or backslash (%2F, %5C) in its path"
+            if decoded in PATH_LITERALS:
+                return (
+                    "must not percent-encode a character that may appear literally in its "
+                    "path (a letter, a digit, - . _ ~ ! $ & ' ( ) * + , ; = : or @); write "
+                    "it unencoded"
+                )
+            i += 3
+            continue
+        if char != "/" and char not in PATH_LITERALS:
+            shown = repr(char) if char.isprintable() and char.isascii() else f"U+{ord(char):04X}"
+            return (
+                f"must not contain {shown} unencoded in its path; percent-encode it "
+                "(RFC 3986 section 3.3)"
+            )
+        i += 1
+    return None
 
 
 def shown_prefix(prefix: str) -> str:
@@ -82,10 +135,12 @@ def _dot_segment(segment: str) -> bool:
 def url_match_key(url: str) -> tuple[str, str, int, tuple[str, ...]] | None:
     """Scheme, host, effective port and path segments of ``url`` as httpx sends it.
 
-    None for a URL that httpx cannot parse or whose path holds a dot segment (also
-    percent-encoded), an encoded slash or backslash (``%2F``, ``%5C``) or a backslash,
-    so such a URL never matches a registered endpoint: the path matched must be the
-    path the receiver serves.
+    None for a URL that httpx cannot parse, whose path holds a dot segment, or whose
+    path as written or as httpx sends it does not spell every byte in its one accepted
+    form (``path_problem``), so such a URL never matches a registered endpoint: the
+    path matched must be the path the receiver serves. The hex digits of
+    percent-encodings are compared in upper case, as a receiver decodes ``%c3%a9`` and
+    ``%C3%A9`` alike.
     """
     try:
         parsed = httpx.URL(url)
@@ -97,8 +152,13 @@ def url_match_key(url: str) -> tuple[str, str, int, tuple[str, ...]] | None:
         return None
     port = parsed.port or (443 if scheme == "https" else 80)
     path = parsed.raw_path.decode("ascii").split("?", 1)[0]
-    if "\\" in path or ENCODED_SEPARATOR.search(path):
+    try:
+        written = urlsplit(url).path
+    except ValueError:
         return None
+    if path_problem(written) is not None or path_problem(path) is not None:
+        return None
+    path = _ESCAPE.sub(lambda m: m.group().upper(), path)
     segments = tuple(path.rstrip("/").split("/")[1:])
     if any(_dot_segment(s) for s in segments):
         return None
@@ -212,9 +272,22 @@ class Settings(BaseModel):
 
     api_token: SecretStr = Field(alias="BROKER_API_TOKEN")
     db_path: str = Field(default="broker.db", alias="BROKER_DB_PATH")
+
+    @field_validator("db_path")
+    @classmethod
+    def _db_path_not_blank(cls, value: str) -> str:
+        # A blank path would only fail when the database is opened, as a traceback.
+        if not value.strip():
+            raise ValueError("BROKER_DB_PATH must not be blank; leave it unset for broker.db")
+        return value
+
     log_level: str = Field(default="INFO", alias="BROKER_LOG_LEVEL")
-    max_output_tokens: int = Field(default=4096, ge=1, alias="BROKER_MAX_OUTPUT_TOKENS")
-    max_body_bytes: int = Field(default=1024 * 1024, ge=1024, alias="BROKER_MAX_BODY_BYTES")
+    max_output_tokens: int = Field(
+        default=4096, ge=1, le=SQLITE_MAX_INTEGER, alias="BROKER_MAX_OUTPUT_TOKENS"
+    )
+    max_body_bytes: int = Field(
+        default=1024 * 1024, ge=1024, le=SQLITE_MAX_INTEGER, alias="BROKER_MAX_BODY_BYTES"
+    )
     # Operator price file on top of the built-in prices.json; validated in create_app.
     price_file: str | None = Field(default=None, alias="BROKER_PRICE_FILE")
 
@@ -226,7 +299,7 @@ class Settings(BaseModel):
         return value
 
     fake_enabled: bool = Field(default=True, alias="BROKER_FAKE_ENABLED")
-    fake_speed: float = Field(default=60.0, gt=0, alias="BROKER_FAKE_SPEED")
+    fake_speed: float = Field(default=60.0, gt=0, allow_inf_nan=False, alias="BROKER_FAKE_SPEED")
 
     openai_api_key: SecretStr | None = Field(default=None, alias="OPENAI_API_KEY")
     openai_webhook_secret: SecretStr | None = Field(default=None, alias="OPENAI_WEBHOOK_SECRET")
@@ -235,18 +308,28 @@ class Settings(BaseModel):
     google_access_token: SecretStr | None = Field(default=None, alias="GOOGLE_ACCESS_TOKEN")
     google_use_adc: bool = Field(default=False, alias="BROKER_GOOGLE_ADC")
 
-    poll_scan_seconds: float = Field(default=1.0, gt=0, alias="BROKER_POLL_SCAN_SECONDS")
-    poll_start_seconds: float = Field(default=5.0, gt=0, alias="BROKER_POLL_START_SECONDS")
-    poll_factor: float = Field(default=2.0, ge=1.0, alias="BROKER_POLL_FACTOR")
-    poll_cap_seconds: float = Field(default=900.0, gt=0, alias="BROKER_POLL_CAP_SECONDS")
+    poll_scan_seconds: float = Field(
+        default=1.0, gt=0, allow_inf_nan=False, alias="BROKER_POLL_SCAN_SECONDS"
+    )
+    poll_start_seconds: float = Field(
+        default=5.0, gt=0, allow_inf_nan=False, alias="BROKER_POLL_START_SECONDS"
+    )
+    poll_factor: float = Field(default=2.0, ge=1.0, allow_inf_nan=False, alias="BROKER_POLL_FACTOR")
+    poll_cap_seconds: float = Field(
+        default=900.0, gt=0, allow_inf_nan=False, alias="BROKER_POLL_CAP_SECONDS"
+    )
     poll_window_fraction: float = Field(
-        default=0.01, ge=0, le=1, alias="BROKER_POLL_WINDOW_FRACTION"
+        default=0.01, ge=0, le=1, allow_inf_nan=False, alias="BROKER_POLL_WINDOW_FRACTION"
     )
     # Bounded: the due-turn queries bind one SQL variable per turn in flight.
     poll_concurrency: int = Field(default=8, ge=1, le=256, alias="BROKER_POLL_CONCURRENCY")
-    poll_max_not_found: int = Field(default=5, ge=1, alias="BROKER_POLL_MAX_NOT_FOUND")
+    poll_max_not_found: int = Field(
+        default=5, ge=1, le=SQLITE_MAX_INTEGER, alias="BROKER_POLL_MAX_NOT_FOUND"
+    )
     # 200 failures at the 900 s cap (jittered to 450 to 900 s) is one to two days of polling.
-    poll_max_fetch_failures: int = Field(default=200, ge=1, alias="BROKER_POLL_MAX_FETCH_FAILURES")
+    poll_max_fetch_failures: int = Field(
+        default=200, ge=1, le=SQLITE_MAX_INTEGER, alias="BROKER_POLL_MAX_FETCH_FAILURES"
+    )
     # Largest vendor answer the broker reads (after content decoding); a larger one is
     # refused without being buffered or parsed. 64 KiB to 256 MiB, default 16 MiB.
     vendor_max_response_bytes: int = Field(
@@ -259,7 +342,9 @@ class Settings(BaseModel):
     poll_fetch_timeout_seconds: float = Field(
         default=90.0, gt=0, le=3600, allow_inf_nan=False, alias="BROKER_POLL_FETCH_TIMEOUT_SECONDS"
     )
-    overdue_grace_seconds: float = Field(default=1800.0, ge=0, alias="BROKER_OVERDUE_GRACE_SECONDS")
+    overdue_grace_seconds: float = Field(
+        default=1800.0, ge=0, allow_inf_nan=False, alias="BROKER_OVERDUE_GRACE_SECONDS"
+    )
 
     # Retention of finished jobs. Unset means off: nothing is ever purged.
     retention_days: float | None = Field(
@@ -301,18 +386,22 @@ class Settings(BaseModel):
         default=None, alias="BROKER_WEBHOOK_ALLOWED_PORTS"
     )
     webhook_timeout_seconds: float = Field(
-        default=5.0, gt=0, alias="BROKER_WEBHOOK_TIMEOUT_SECONDS"
+        default=5.0, gt=0, allow_inf_nan=False, alias="BROKER_WEBHOOK_TIMEOUT_SECONDS"
     )
-    webhook_concurrency: int = Field(default=4, ge=1, alias="BROKER_WEBHOOK_CONCURRENCY")
-    webhook_max_attempts: int = Field(default=8, ge=1, alias="BROKER_WEBHOOK_MAX_ATTEMPTS")
+    webhook_concurrency: int = Field(
+        default=4, ge=1, le=SQLITE_MAX_INTEGER, alias="BROKER_WEBHOOK_CONCURRENCY"
+    )
+    webhook_max_attempts: int = Field(
+        default=8, ge=1, le=SQLITE_MAX_INTEGER, alias="BROKER_WEBHOOK_MAX_ATTEMPTS"
+    )
     webhook_max_age_seconds: float = Field(
-        default=86400.0, gt=0, alias="BROKER_WEBHOOK_MAX_AGE_SECONDS"
+        default=86400.0, gt=0, allow_inf_nan=False, alias="BROKER_WEBHOOK_MAX_AGE_SECONDS"
     )
     webhook_backoff_start_seconds: float = Field(
-        default=5.0, gt=0, alias="BROKER_WEBHOOK_BACKOFF_START_SECONDS"
+        default=5.0, gt=0, allow_inf_nan=False, alias="BROKER_WEBHOOK_BACKOFF_START_SECONDS"
     )
     webhook_backoff_cap_seconds: float = Field(
-        default=3600.0, gt=0, alias="BROKER_WEBHOOK_BACKOFF_CAP_SECONDS"
+        default=3600.0, gt=0, allow_inf_nan=False, alias="BROKER_WEBHOOK_BACKOFF_CAP_SECONDS"
     )
     # Submit-time DNS of a webhook host: a deadline per lookup and a cap on lookups in
     # flight, so a slow resolver can neither hold a request nor fill the thread pool.

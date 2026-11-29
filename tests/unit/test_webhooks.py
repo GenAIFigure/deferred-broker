@@ -11,6 +11,7 @@ import pytest
 from conftest import AUTH, Clock, running
 from test_ssrf import OK, RecordingBackend, resolver_for
 
+from deferred_broker.config import endpoint_for
 from deferred_broker.providers.fake import FakeProvider
 from deferred_broker.ssrf import vetted_client
 from deferred_broker.states import JobState
@@ -277,12 +278,12 @@ async def test_redirect_counts_as_failure(make_settings):
         assert len(capture.requests) == 1
 
 
-def test_readme_verification_snippet_accepts_broker_signatures():
+def test_documented_verification_snippet_accepts_broker_signatures():
     import re
     import time
     from pathlib import Path
 
-    readme = (Path(__file__).parents[2] / "README.md").read_text()
+    readme = (Path(__file__).parents[2] / "docs" / "api.md").read_text()
     snippet = re.search(r"Verify a delivery:\n\n```python\n(.*?)```", readme, re.S).group(1)
     namespace: dict = {}
     exec(snippet, namespace)  # noqa: S102 (our own documentation)
@@ -346,7 +347,9 @@ def queue_with(make_settings, timeout: str) -> tuple[Store, WebhookQueue]:
     return store, WebhookQueue(store, settings, vetted_client(settings, by_name, SlowAndFast()))
 
 
-def stored_job(store: Store, job_id: str, host: str) -> Job:
+def stored_job(store: Store, queue: WebhookQueue, job_id: str, host: str) -> Job:
+    """A finished job with the registration submit records for its URL."""
+    endpoint = endpoint_for(f"https://{host}/hook", queue._settings.webhook_endpoints)
     job = Job(
         id=job_id,
         provider="fake",
@@ -366,6 +369,7 @@ def stored_job(store: Store, job_id: str, host: str) -> Job:
         estimate={},
         continuation_id=None,
         last_error=None,
+        webhook_endpoint=endpoint.prefix if endpoint is not None else None,
     )
     store.insert_job(job)
     return job
@@ -373,7 +377,9 @@ def stored_job(store: Store, job_id: str, host: str) -> Job:
 
 async def test_delivery_has_a_total_time_limit(make_settings):
     store, queue = queue_with(make_settings, timeout="0.2")
-    queue.enqueue(stored_job(store, "job_slow", "slow.example.com"), JobState.COMPLETED, None)
+    queue.enqueue(
+        stored_job(store, queue, "job_slow", "slow.example.com"), JobState.COMPLETED, None
+    )
     await asyncio.wait_for(queue.run_once(), timeout=5)
     [delivery] = store.deliveries_for_job("job_slow")
     assert delivery.state == "pending" and delivery.attempts == 1
@@ -384,9 +390,13 @@ async def test_slow_receiver_does_not_hold_up_other_deliveries(make_settings):
     store, queue = queue_with(make_settings, timeout="30")
     loop = asyncio.create_task(queue.run(interval=0.01))
     try:
-        queue.enqueue(stored_job(store, "job_slow", "slow.example.com"), JobState.COMPLETED, None)
+        queue.enqueue(
+            stored_job(store, queue, "job_slow", "slow.example.com"), JobState.COMPLETED, None
+        )
         await asyncio.sleep(0.05)  # the slow delivery is now in flight
-        queue.enqueue(stored_job(store, "job_fast", "fast.example.com"), JobState.COMPLETED, None)
+        queue.enqueue(
+            stored_job(store, queue, "job_fast", "fast.example.com"), JobState.COMPLETED, None
+        )
         for _ in range(100):
             if store.deliveries_for_job("job_fast")[0].state == "delivered":
                 break

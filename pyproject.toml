@@ -6,6 +6,34 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Sritharan K" }]
+keywords = [
+    "llm",
+    "batch-inference",
+    "deferred-inference",
+    "openai",
+    "gemini",
+    "google-cloud",
+    "cost-optimization",
+    "fastapi",
+    "sqlite",
+    "webhooks",
+    "standard-webhooks",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
@@ -14,6 +42,13 @@ dependencies = [
     "httpcore>=1.0.7,<1.1",
     "pydantic>=2.9",
 ]
+
+[project.urls]
+Homepage = "https://github.com/GenAIFigure/deferred-broker"
+Documentation = "https://github.com/GenAIFigure/deferred-broker/tree/main/docs"
+Repository = "https://github.com/GenAIFigure/deferred-broker"
+Issues = "https://github.com/GenAIFigure/deferred-broker/issues"
+Changelog = "https://github.com/GenAIFigure/deferred-broker/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 google = ["google-auth[requests]>=2.35"]
@@ -75,3 +110,5 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-ra"
+# A test that stalls dumps the stacks of every thread after this many seconds.
+faulthandler_timeout = 120

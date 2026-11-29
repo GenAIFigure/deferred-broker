@@ -1,9 +1,7 @@
-"""Savings ledger: exactly-once entries, frozen prices, v1.1 backfill, same numbers."""
+"""Savings ledger: exactly-once entries, frozen prices, same numbers."""
 
 from __future__ import annotations
 
-import json
-import sqlite3
 from dataclasses import asdict
 from decimal import Decimal
 from typing import Any
@@ -11,16 +9,18 @@ from typing import Any
 import pytest
 
 from deferred_broker.api import _savings_totals
-from deferred_broker.pricing import Cost, PriceTable, money
+from deferred_broker.pricing import EXPECTED_VENDOR_TIER, USAGE_FINAL, Cost, PriceTable, money
 from deferred_broker.providers.base import Usage
 from deferred_broker.states import JobState
-from deferred_broker.store import MIGRATIONS, Job, Store, utc_day
+from deferred_broker.store import Job, Store, utc_day
 
 DAY = 86400.0
 # 2026-12-30T00:00:00Z: the test days run over the 2027-01-01 price change of
 # gemini-3.8-flash in prices.json.
 D0 = 1_798_588_800.0
 PRICES = PriceTable.load_default()
+# Usage from a terminal response at the priced tier, as the poller records it for fake/2h.
+FINAL_2H = {"usage_basis": USAGE_FINAL, "vendor_tier": "2h"}
 
 
 def make_job(
@@ -54,16 +54,31 @@ def make_job(
 
 
 def bill(store: Store, job_id: str, seq: int, usage: Usage | None, finished_at: float) -> int:
+    """A turn completed with ``usage`` from a terminal response at the priced vendor tier,
+    with the provenance the poller records for it."""
+    job = store.get_job(job_id)
+    assert job is not None
     turn = store.insert_turn(job_id, seq, 2.0, finished_at - 60)
     store.update_turn(turn.id, vendor_id=f"v_{job_id}_{seq}", state=JobState.IN_PROGRESS)
     store.update_turn(
         turn.id,
         state=JobState.COMPLETED,
         usage=usage,
+        usage_basis=USAGE_FINAL if usage is not None else None,
+        vendor_tier=EXPECTED_VENDOR_TIER.get((job.provider, job.tier)),
         finished_at=finished_at,
         updated_at=finished_at,
     )
     return turn.id
+
+
+def unledgered(store: Store) -> int:
+    """Finished turns not in the savings ledger; each path ledgers its turn as it ends."""
+    return int(
+        store._conn.execute(
+            "SELECT COUNT(*) FROM turns WHERE finished_at IS NOT NULL AND ledgered = 0"
+        ).fetchone()[0]
+    )
 
 
 def ledger_rows(store: Store) -> list[dict[str, Any]]:
@@ -71,7 +86,7 @@ def ledger_rows(store: Store) -> list[dict[str, Any]]:
 
 
 def reference_totals(store: Store, start: float) -> list[dict[str, Any]]:
-    """The v1.1 /savings maths: price every billed turn at read time."""
+    """The /savings maths without a ledger: price every billed turn at read time."""
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     for row in store.billed_turns_since(start):
         group = groups.setdefault(
@@ -126,7 +141,7 @@ def test_billed_turn_is_ledgered_exactly_once(tmp_path):
     store.update_turn(turn_id, usage=usage, finished_at=D0 + 100)
     store.update_turn(turn_id, finished_at=D0 + 100, overdue=True)
     store.update_turn(turn_id, state=JobState.COMPLETED, updated_at=D0 + 200)
-    assert store.ledger_unledgered() == 0
+    assert unledgered(store) == 0
     rows = ledger_rows(store)
     assert len(rows) == 1
     row = rows[0]
@@ -142,7 +157,7 @@ def test_a_turn_with_usage_but_not_finished_is_not_ledgered(tmp_path):
     turn = store.insert_turn("job_1", 1, 2.0, D0)
     store.update_turn(turn.id, vendor_id="v", state=JobState.IN_PROGRESS, usage=Usage(10, 0))
     assert ledger_rows(store) == []
-    store.update_turn(turn.id, state=JobState.COMPLETED, finished_at=D0 + 5)
+    store.update_turn(turn.id, state=JobState.COMPLETED, finished_at=D0 + 5, **FINAL_2H)
     assert [r["turns"] for r in ledger_rows(store)] == [1]
 
 
@@ -153,7 +168,9 @@ def test_rolled_back_turn_update_leaves_no_ledger_entry(tmp_path):
     store.update_turn(turn.id, vendor_id="v", state=JobState.IN_PROGRESS)
     usage = Usage(input_tokens=100, output_tokens=10)
     with pytest.raises(RuntimeError), store.transaction():
-        store.update_turn(turn.id, state=JobState.COMPLETED, usage=usage, finished_at=D0 + 1)
+        store.update_turn(
+            turn.id, state=JobState.COMPLETED, usage=usage, finished_at=D0 + 1, **FINAL_2H
+        )
         raise RuntimeError("stop before commit")
     got = store.get_turn(turn.id)
     assert got is not None and got.usage is None and got.finished_at is None
@@ -161,8 +178,10 @@ def test_rolled_back_turn_update_leaves_no_ledger_entry(tmp_path):
     job = store._conn.execute("SELECT ledger_counted FROM jobs").fetchone()
     assert job[0] == 0
     # The retried write ledgers it once.
-    store.update_turn(turn.id, state=JobState.COMPLETED, usage=usage, finished_at=D0 + 1)
-    store.update_turn(turn.id, state=JobState.COMPLETED, usage=usage, finished_at=D0 + 1)
+    for _ in range(2):
+        store.update_turn(
+            turn.id, state=JobState.COMPLETED, usage=usage, finished_at=D0 + 1, **FINAL_2H
+        )
     assert [(r["turns"], r["jobs"]) for r in ledger_rows(store)] == [(1, 1)]
 
 
@@ -329,64 +348,3 @@ def test_ledger_totals_equal_the_per_turn_computation_at_day_boundaries(tmp_path
     assert any(r["unpriced_turns"] for r in everything)
     for start in boundaries:
         assert _savings_totals(store, utc_day(start)) == reference_totals(store, start), start
-
-
-def test_backfill_from_a_version_3_database(tmp_path):
-    path = str(tmp_path / "v11.sqlite")
-    # Build the v1.1 schema (version 3) and data with plain SQL, as v1.1 left it.
-    conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("CREATE TABLE schema_version (version INTEGER)")
-    for version, script in enumerate(MIGRATIONS[:3], start=1):
-        for statement in script.split(";"):
-            if statement.strip():
-                conn.execute(statement)
-        conn.execute("INSERT INTO schema_version VALUES (?)", (version,))
-    reference = Store(":memory:")  # the same data through the new code, for comparison
-    rows = [
-        ("j1", "fake", "fake-ok", "8h", 1, Usage(1000, 200, output_tokens=500), D0 + 5),
-        ("j1", "fake", "fake-ok", "8h", 2, Usage(300, output_tokens=30), D0 + DAY + 5),
-        ("j2", "openai", "gpt-6.2-sol", "2h", 1, Usage(5000, 100, output_tokens=900), D0 + 50),
-        ("j3", "google", "gemini-unknown", "deferred", 1, Usage(42), D0 + 2 * DAY),
-        ("j4", "fake", "fake-ok", "2h", 1, None, D0 + 7),  # failed, no usage
-    ]
-    for job_id, provider, model, tier, seq, usage, finished in rows:
-        if seq == 1:
-            conn.execute(
-                """INSERT INTO jobs (id, provider, model, tier, state, created_at, updated_at,
-                   worst_case_finish, turns_expected, metadata, decision_reason, estimate)
-                   VALUES (?, ?, ?, ?, 'completed', ?, ?, ?, 1, '{}', 'test', '{}')""",
-                (job_id, provider, model, tier, D0, finished, D0 + 7200),
-            )
-            reference.insert_job(make_job(job_id, provider, model, tier))
-        conn.execute(
-            """INSERT INTO turns (job_id, seq, vendor_id, state, target_hours, usage,
-               submitted_at, finished_at, updated_at) VALUES (?, ?, ?, ?, 8, ?, ?, ?, ?)""",
-            (
-                job_id,
-                seq,
-                f"v{job_id}{seq}",
-                "completed" if usage else "failed",
-                json.dumps(asdict(usage)) if usage else None,
-                D0,
-                finished,
-                finished,
-            ),
-        )
-        # A turn finished before 1.3 without usage is not counted, as 1.2 left it.
-        if usage is not None:
-            bill(reference, job_id, seq, usage, finished)
-    conn.close()
-
-    store = Store(path)
-    assert store.schema_version() == len(MIGRATIONS)
-    assert ledger_rows(store) == ledger_rows(reference)
-    assert _savings_totals(store, None) == reference_totals(store, 0.0)
-    unledgered = store._conn.execute(
-        "SELECT COUNT(*) FROM turns WHERE finished_at IS NOT NULL AND ledgered = 0"
-    ).fetchone()[0]
-    assert unledgered == 0
-    store.close()
-    # Opening again backfills nothing twice.
-    again = Store(path)
-    assert again.ledger_unledgered() == 0
-    assert ledger_rows(again) == ledger_rows(reference)

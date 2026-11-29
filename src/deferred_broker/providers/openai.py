@@ -47,6 +47,7 @@ from deferred_broker.providers.base import (
     Usage,
     check_option_keys,
     handle_from_create,
+    token_count,
 )
 from deferred_broker.states import JobState
 
@@ -71,8 +72,16 @@ STATUS_MAP: dict[str, JobState] = {
 }
 
 
-def _int(value: Any) -> int:
-    return value if isinstance(value, int) else 0
+def _optional_count(value: Any) -> int | None:
+    """An optional count: absent or null is zero, anything else must be a valid count."""
+    return 0 if value is None else token_count(value)
+
+
+def _details(value: Any) -> dict[str, Any] | None:
+    """A details object: absent or null is empty, anything but an object is malformed."""
+    if value is None:
+        return {}
+    return value if isinstance(value, dict) else None
 
 
 # Usage counts without which a turn's usage is unknown; see parse_usage.
@@ -83,31 +92,68 @@ UNDOCUMENTED_BILLING = frozenset({JobState.FAILED, JobState.CANCELLED})
 
 
 def parse_usage(raw: Any) -> Usage | None:
-    """The usage object as Usage, or None when it is absent or lacks a required count.
+    """The usage object as Usage, or None when it is absent or a count is unknown.
 
-    A missing ``input_tokens`` or ``output_tokens`` is an unknown count, not zero.
+    A missing ``input_tokens`` or ``output_tokens`` is an unknown count, not zero. A
+    count that is present but not a valid count (base.token_count: negative, above
+    base.MAX_TOKEN_COUNT, a bool, a float or text), or a details object that is not
+    an object, makes the whole usage unknown, never priced. Absent detail counts are
+    zero. So do counts that contradict each other: parts above their total
+    (``Usage.parts_fit``) or a TTL breakdown that disagrees with ``cache_write_tokens``.
+    An empty TTL breakdown is treated as a missing one.
     """
     if not isinstance(raw, dict):
         return None
-    in_details = raw.get("input_tokens_details") or {}
-    out_details = raw.get("output_tokens_details") or {}
-    writes = _int(in_details.get("cache_write_tokens"))
-    ttl = in_details.get("cache_write_tokens_details")
-    if isinstance(ttl, dict):
-        write_30m, write_12h = _int(ttl.get("ttl_30m_tokens")), _int(ttl.get("ttl_12h_tokens"))
-    else:
-        # Unverified: cache writes without a TTL breakdown are priced as 30-minute writes.
-        write_30m, write_12h = writes, 0
-    if not all(isinstance(raw.get(k), int) for k in REQUIRED_USAGE_KEYS):
+    required = [token_count(raw.get(key)) for key in REQUIRED_USAGE_KEYS]
+    in_details = _details(raw.get("input_tokens_details"))
+    out_details = _details(raw.get("output_tokens_details"))
+    if in_details is None or out_details is None:
         return None
-    return Usage(
-        input_tokens=_int(raw.get("input_tokens")),
-        cached_input_tokens=_int(in_details.get("cached_tokens")),
+    ttl = in_details.get("cache_write_tokens_details")
+    if ttl is not None and not isinstance(ttl, dict):
+        return None
+    optional = {
+        "cached": in_details.get("cached_tokens"),
+        "writes": in_details.get("cache_write_tokens"),
+        "reasoning": out_details.get("reasoning_tokens"),
+        "ttl_30m": None if ttl is None else ttl.get("ttl_30m_tokens"),
+        "ttl_12h": None if ttl is None else ttl.get("ttl_12h_tokens"),
+    }
+    counts: dict[str, int] = {}
+    for name, value in optional.items():
+        count = _optional_count(value)
+        if count is None:
+            return None
+        counts[name] = count
+    input_tokens, output_tokens = required
+    if input_tokens is None or output_tokens is None:
+        return None
+    # A breakdown names at least one TTL count; an empty one ({} or only nulls) says
+    # nothing and is treated as missing.
+    split_given = ttl is not None and any(
+        ttl.get(key) is not None for key in ("ttl_30m_tokens", "ttl_12h_tokens")
+    )
+    if not split_given:
+        # Unverified: cache writes without a TTL breakdown are priced as 30-minute writes.
+        write_30m, write_12h = counts["writes"], 0
+    else:
+        write_30m, write_12h = counts["ttl_30m"], counts["ttl_12h"]
+        # The breakdown splits cache_write_tokens: when both are given they must agree.
+        if in_details.get("cache_write_tokens") is not None and (
+            write_30m + write_12h != counts["writes"]
+        ):
+            return None
+    usage = Usage(
+        input_tokens=input_tokens,
+        cached_input_tokens=counts["cached"],
         cache_write_30m_tokens=write_30m,
         cache_write_12h_tokens=write_12h,
-        output_tokens=_int(raw.get("output_tokens")),
-        reasoning_tokens=_int(out_details.get("reasoning_tokens")),
+        output_tokens=output_tokens,
+        reasoning_tokens=counts["reasoning"],
     )
+    # Parts above their total (cached plus cache writes above input, reasoning above
+    # output) contradict each other: unknown, never priced.
+    return usage if usage.parts_fit() else None
 
 
 def parse_response(data: dict[str, Any]) -> TurnStatus:

@@ -4,7 +4,7 @@ import pytest
 
 from deferred_broker.providers.base import ToolCall, Usage
 from deferred_broker.states import IllegalTransition, JobState
-from deferred_broker.store import MIGRATIONS, Job, Store
+from deferred_broker.store import Job, Store
 
 
 def make_job(job_id: str = "job_1") -> Job:
@@ -28,17 +28,6 @@ def make_job(job_id: str = "job_1") -> Job:
         continuation_id=None,
         last_error=None,
     )
-
-
-def test_migrations_apply_once(tmp_path):
-    path = str(tmp_path / "db.sqlite")
-    store = Store(path)
-    assert store.schema_version() == len(MIGRATIONS)
-    store.close()
-    again = Store(path)
-    assert again.schema_version() == len(MIGRATIONS)
-    rows = sqlite3.connect(path).execute("SELECT COUNT(*) FROM schema_version").fetchone()
-    assert rows[0] == len(MIGRATIONS)
 
 
 def test_job_and_turn_round_trip(tmp_path):
@@ -97,29 +86,6 @@ def test_due_turns_only_active_with_vendor_id(tmp_path):
     assert store.due_turns(4.0, 10) == []
     store.update_turn(t1.id, state=JobState.COMPLETED)
     assert store.due_turns(10.0, 10) == []
-
-
-def test_migration_3_upgrades_a_version_2_database(tmp_path):
-    path = str(tmp_path / "db.sqlite")
-    conn = sqlite3.connect(path)
-    conn.execute("CREATE TABLE schema_version (version INTEGER)")
-    for version, script in enumerate(MIGRATIONS[:2], start=1):
-        conn.executescript(script)
-        conn.execute("INSERT INTO schema_version VALUES (?)", (version,))
-    conn.execute(
-        """INSERT INTO jobs (id, provider, model, tier, state, created_at, updated_at,
-           worst_case_finish, turns_expected, metadata, decision_reason, estimate)
-           VALUES ('job_old', 'fake', 'fake-ok', '2h', 'queued', 1, 1, 2, 1, '{}', 'r', '{}')"""
-    )
-    conn.commit()
-    conn.close()
-    store = Store(path)
-    assert store.schema_version() == len(MIGRATIONS)
-    job = store.get_job("job_old")
-    assert job is not None and job.tools is None and job.vendor_options is None
-    rows = store._conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
-    indexes = {r[0] for r in rows}
-    assert {"jobs_created", "jobs_state_created", "deliveries_job", "turns_finished"} <= indexes
 
 
 def test_tools_and_vendor_options_round_trip(tmp_path):

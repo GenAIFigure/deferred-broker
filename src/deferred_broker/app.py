@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Callable
 import httpx
 from fastapi import FastAPI
 
-from deferred_broker import api, inbound
+from deferred_broker import __version__, api, inbound
 from deferred_broker.config import Settings
 from deferred_broker.guard import RequestGuard, TrustedHosts
 from deferred_broker.logging import get_logger, register_secrets, setup_logging
@@ -27,7 +27,7 @@ from deferred_broker.providers.google import AdcToken, GoogleProvider, StaticTok
 from deferred_broker.providers.openai import OpenAIProvider
 from deferred_broker.retention import Checkpointer, Retention
 from deferred_broker.ssrf import Resolver, SubmitResolver, system_resolver, vetted_client
-from deferred_broker.store import Store
+from deferred_broker.store import Store, UnsupportedDatabase, check_database
 from deferred_broker.webhooks import WebhookQueue
 
 log = get_logger(__name__)
@@ -73,6 +73,15 @@ def create_app(
     # problem in the message (PriceFileError), so the broker never runs on wrong prices.
     prices = PriceTable.load(settings.price_file)
     log.info("prices loaded", extra=prices.summary())
+    # Also before the app exists, read-only: a database this release does not open (a
+    # pre-release schema, an unknown version, tables without a version) stops the
+    # start with one log line and exit status 1, before anything serves, and the file
+    # keeps every byte. The Store checks again when it opens the database.
+    try:
+        check_database(settings.db_path)
+    except UnsupportedDatabase as exc:
+        log.error(str(exc))
+        raise SystemExit(1) from None
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -109,14 +118,16 @@ def create_app(
         app.state.clock = clock
         # One process owns the database, so a job still in submitting lost its submit.
         poller.fail_stale_submits()
-        # A stop between a turn write and its job write (older versions) is repaired here.
+        # Defensive: this release writes a finished turn and its job in one transaction,
+        # so only a write outside the broker leaves a job active with its newest vendor
+        # turn finished. Such a job is repaired here and counted in a warning.
         poller.reconcile()
         # Inbound poll requests are stored with their turn: one that a write before the
         # stop pushed back is due again now.
         poller.restore_poll_requests()
-        # Erased content (a purge, the version 7 sweep) leaves the database files only
-        # when a checkpoint succeeds. One left pending by a stop or a blocking reader is
-        # tried now, whether retention is on or not; the checkpoint task retries it.
+        # Erased content (a purge) leaves the database files only when a checkpoint
+        # succeeds. One left pending by a stop or a blocking reader is tried now, whether
+        # retention is on or not; the checkpoint task retries it.
         try:
             checkpointer.service()
         except Exception:
@@ -136,7 +147,8 @@ def create_app(
             tasks = [
                 asyncio.create_task(poller.run(), name="poller"),
                 asyncio.create_task(webhooks.run(), name="webhooks"),
-                # Not tied to retention: the version 7 sweep leaves pending checkpoints too.
+                # Not tied to retention: a purge's pending checkpoint outlives a restart
+                # with retention off.
                 asyncio.create_task(checkpointer.run(), name="checkpoint"),
             ]
             if retention.enabled:
@@ -159,7 +171,7 @@ def create_app(
 
     app = FastAPI(
         title="deferred-broker",
-        version="1.3.0",
+        version=__version__,
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,

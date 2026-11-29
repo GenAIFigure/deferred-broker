@@ -187,11 +187,14 @@ async def test_an_inbound_poll_of_a_stopped_turn_fetches_once_and_stops_again(ma
 
 
 async def test_other_fetch_failures_still_fail_the_turn(make_settings, clock):
-    vendor = Vendor([big(), httpx.Response(500), big(), httpx.Response(500)])
+    """Oversized answers do not shield a turn from failing fetches that follow them. An
+    oversized answer is a 2xx, so it ends a failure run before it (see
+    test_cancel_answers_count_apart.py); two failures in a row after it fail the turn."""
+    vendor = Vendor([big(), httpx.Response(500), httpx.Response(500)])
     settings = settings_for(make_settings, SMALL, BROKER_POLL_MAX_FETCH_FAILURES="2")
     async with running(settings, providers=provider(vendor, SMALL), clock=clock) as (client, app):
         job_id = (await client.post("/jobs", json=BODY, headers=AUTH)).json()["id"]
-        for _ in range(4):
+        for _ in range(3):
             assert await poll_now(app) == 1
         view = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
         assert view["state"] == "failed"

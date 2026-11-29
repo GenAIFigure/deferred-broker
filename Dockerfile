@@ -32,7 +32,7 @@ VOLUME ["/data"]
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).status == 200 else 1)"]
-# One worker: SQLite and the per-job locks are process-local (see README, Limits).
+# One worker: SQLite and the per-job locks are process-local (see docs/limits.md).
 # Admission limit: once 256 connections are open or 256 requests are in progress,
 # uvicorn answers each further request with 503 instead of running it. Idle keep-alive
 # connections close after 5 s (the uvicorn default, kept explicit), so they do not hold

@@ -30,6 +30,15 @@ def vendor(answer: dict) -> google.GoogleProvider:
     )
 
 
+def unledgered(store: Store) -> int:
+    """Finished turns not in the savings ledger; each path ledgers its turn as it ends."""
+    return int(
+        store._conn.execute(
+            "SELECT COUNT(*) FROM turns WHERE finished_at IS NOT NULL AND ledgered = 0"
+        ).fetchone()[0]
+    )
+
+
 async def failed_job(make_settings, clock, answer: dict, tmp_path=None):
     env = {"BROKER_FAKE_ENABLED": "false"}
     if tmp_path is not None:
@@ -47,8 +56,8 @@ async def failed_job(make_settings, clock, answer: dict, tmp_path=None):
         store.update_turn(store.latest_turn(job_id).id, next_poll_at=clock())
         await app.state.poller.run_once()
         view = (await client.get(f"/jobs/{job_id}", headers=AUTH)).json()
-        # The startup backfill and the purge path ledger only what is not ledgered yet.
-        assert store.ledger_unledgered() == 0
+        # The turn is in the ledger from the write that finished it.
+        assert unledgered(store) == 0
         report = (await client.get("/savings", headers=AUTH)).json()
     return view, report
 
@@ -89,7 +98,7 @@ async def test_a_failure_after_billed_steps_without_usage_is_counted_once_as_unc
     assert report["totals"] == []
     (row,) = report["unconfirmed"]
     assert (row["unconfirmed_turns"], row["unbilled_turns"]) == (1, 0)
-    assert row["unconfirmed_tier_cost_usd"] == "0.000000"
+    assert row["partial_estimate_requested_tier_usd"] == "0.000000"
 
 
 async def test_a_restart_and_a_purge_do_not_count_the_failure_again(make_settings, clock, tmp_path):
@@ -98,7 +107,7 @@ async def test_a_restart_and_a_purge_do_not_count_the_failure_again(make_setting
     await failed_job(make_settings, clock, answer, tmp_path=path)
     store = Store(str(path))
     try:
-        assert store.ledger_unledgered() == 0
+        assert unledgered(store) == 0
         clock.advance(400 * 86400)
         assert store.purge_finished(clock(), 100) == 1
         (entry,) = store.ledger_entries()

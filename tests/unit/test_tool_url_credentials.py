@@ -1,18 +1,17 @@
 """Credentials embedded in a tool URL's path (or under an unremarkable query name) are
-refused at submit, removed from job detail and scrubbed from stored rows, while
-ordinary paths (versions, UUIDs, dates, slugs) stay accepted."""
+refused at submit and removed from job detail, while ordinary paths (versions, UUIDs,
+dates, slugs) stay accepted."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
-from pathlib import Path
 
 import pytest
 from conftest import AUTH, running
 
 from deferred_broker.providers.fake import FakeProvider
-from deferred_broker.store import MIGRATIONS, Store
+from deferred_broker.states import JobState
+from deferred_broker.store import Job, Store
 from deferred_broker.tool_policy import (
     REDACTED,
     check_tools,
@@ -202,71 +201,34 @@ async def test_submit_refuses_a_url_path_credential_and_stores_nothing(make_sett
         assert count == 0
 
 
-def _store_at(path: str, version: int) -> None:
-    conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("CREATE TABLE schema_version (version INTEGER)")
-    for number, script in enumerate(MIGRATIONS[:version], start=1):
-        conn.execute("BEGIN")
-        for statement in script.split(";"):
-            if statement.strip():
-                conn.execute(statement)
-        conn.execute("INSERT INTO schema_version VALUES (?)", (number,))
-        conn.execute("COMMIT")
-    conn.close()
-
-
-def _insert(path: str, job_id: str, tools: list, redacted: int | None) -> None:
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "INSERT INTO jobs (id, provider, model, tier, state, created_at, updated_at,"
-        " deadline, worst_case_finish, turns_expected, max_output_tokens, instructions,"
-        " webhook_url, metadata, decision_reason, estimate, continuation_id, last_error,"
-        " idempotency_key, tools, vendor_options, tools_redacted) VALUES (?, 'fake',"
-        " 'fake-ok', 'soonest', 'completed', 0, 0, NULL, 0, 2, 1, NULL, NULL, '{}', 'r',"
-        " '{}', NULL, NULL, NULL, ?, NULL, ?)",
-        (job_id, json.dumps(tools), redacted),
+async def test_job_detail_hides_a_path_credential_in_a_stored_row(make_settings):
+    # Submit refuses such a declaration; the row is written directly, on the baseline
+    # schema, to check that job detail still never shows it.
+    store = Store(make_settings().db_path)
+    store.insert_job(
+        Job(
+            "job_old",
+            "fake",
+            "fake-ok",
+            "soonest",
+            JobState.COMPLETED,
+            0.0,
+            0.0,
+            None,
+            0.0,
+            2,
+            1,
+            None,
+            None,
+            {},
+            "r",
+            {},
+            None,
+            None,
+            tools=[mcp(f"https://mcp.example.com/{JWT}/sse")],
+        )
     )
-    conn.commit()
-    conn.close()
-
-
-def _row(store: Store, job_id: str) -> tuple[list, int]:
-    r = store._conn.execute(
-        "SELECT tools, tools_redacted FROM jobs WHERE id = ?", (job_id,)
-    ).fetchone()
-    return json.loads(r["tools"]), r["tools_redacted"]
-
-
-def test_rows_checked_before_the_path_rule_are_checked_again(make_settings):
-    path = make_settings().db_path
-    _store_at(path, 8)  # as an earlier 1.3 build left it: version 7 already swept
-    url_secret = [mcp(f"https://mcp.example.com/{OPENAI_KEY}/sse")]
-    clean = [mcp("https://mcp.example.com/v1/sse")]
-    _insert(path, "job_path", url_secret, 0)  # passed the older check
-    _insert(path, "job_clean", clean, 0)
-    _insert(path, "job_was_redacted", clean, 1)  # credentials removed earlier
-    _insert(path, "job_was_redacted_path", url_secret, 1)
-
-    store = Store(path)
-    tools, flag = _row(store, "job_path")
-    assert flag == 1 and OPENAI_KEY not in json.dumps(tools)
-    assert tools[0]["server_url"] == f"https://mcp.example.com/{REDACTED}/sse"
-    assert _row(store, "job_clean") == (clean, 0)
-    # A job redacted earlier stays redacted: its tools are not what the caller declared.
-    assert _row(store, "job_was_redacted") == (clean, 1)
-    tools, flag = _row(store, "job_was_redacted_path")
-    assert flag == 1 and OPENAI_KEY not in json.dumps(tools)
-    assert store.get_job("job_was_redacted").tools_redacted is True
-    assert store.redact_stored_tools() == 0
     store.close()
-    raw = b"".join(p.read_bytes() for p in (Path(path), Path(path + "-wal")) if p.exists())
-    assert OPENAI_KEY.encode() not in raw
-
-
-async def test_job_detail_hides_a_path_credential_stored_by_an_older_version(make_settings):
-    path = make_settings().db_path
-    _store_at(path, len(MIGRATIONS))
-    _insert(path, "job_old", [mcp(f"https://mcp.example.com/{JWT}/sse")], 0)
     async with running(make_settings(), providers={"fake": FakeProvider(speed=1)}) as (
         client,
         _,

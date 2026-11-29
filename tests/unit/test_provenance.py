@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import sqlite3
-from decimal import Decimal
-
 from conftest import AUTH, fixture, running
 
-from deferred_broker.api import _savings_totals
 from deferred_broker.pricing import (
     CONFIRMED,
-    LEGACY,
     UNBILLED,
     UNCONFIRMED,
     USAGE_FINAL,
@@ -23,7 +18,6 @@ from deferred_broker.providers import google, openai
 from deferred_broker.providers.base import ProviderError, TurnStatus, Usage
 from deferred_broker.providers.fake import FakeProvider
 from deferred_broker.states import JobState
-from deferred_broker.store import MIGRATIONS, Store
 
 USAGE = Usage(input_tokens=1000, cached_input_tokens=200, output_tokens=500)
 
@@ -70,7 +64,9 @@ def test_billing_class_rules():
     # No documented response value for Google Standard: never confirmed.
     assert billing_class("google", "standard", USAGE_FINAL, "standard") == UNCONFIRMED
     assert billing_class("fake", "2h", USAGE_FINAL, "2h") == CONFIRMED
-    assert billing_class("fake", "2h", None, None) == LEGACY
+    # No recorded provenance: never confirmed money.
+    assert billing_class("fake", "2h", None, "2h") == UNCONFIRMED
+    assert billing_class("fake", "2h", None, None) == UNCONFIRMED
 
 
 # Adapters
@@ -123,7 +119,7 @@ async def test_interim_usage_then_local_poll_failure_is_unconfirmed(make_setting
         (row,) = report["unconfirmed"]
         assert (row["provider"], row["tier"], row["unconfirmed_turns"]) == ("fake", "2h", 1)
         assert row["unbilled_turns"] == 0
-        assert row["unconfirmed_standard_cost_usd"] == "0.002820"
+        assert row["partial_estimate_standard_usd"] == "0.002820"
 
 
 async def test_vendor_tier_other_than_requested_is_unconfirmed(make_settings, clock, tmp_path):
@@ -168,7 +164,7 @@ async def test_unbilled_failure_counts_no_money(make_settings, clock):
         assert report["totals"] == []
         (row,) = report["unconfirmed"]
         assert (row["unconfirmed_turns"], row["unbilled_turns"]) == (0, 1)
-        assert row["unconfirmed_standard_cost_usd"] == "0.000000"
+        assert row["partial_estimate_standard_usd"] == "0.000000"
 
 
 async def test_terminal_usage_at_the_requested_tier_is_confirmed(make_settings, clock):
@@ -197,89 +193,3 @@ async def test_terminal_usage_at_the_requested_tier_is_confirmed(make_settings, 
             "savings_usd",
         }
         assert (row["turns"], row["jobs"]) == (1, 1)
-
-
-# Migration 6
-
-
-def _v12_database(path: str) -> None:
-    """Schema version 4 (1.2.0) with one ledgered turn and one turn still running."""
-    conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("CREATE TABLE schema_version (version INTEGER)")
-    for version, script in enumerate(MIGRATIONS[:4], start=1):
-        for statement in script.split(";"):
-            if statement.strip():
-                conn.execute(statement)
-        conn.execute("INSERT INTO schema_version VALUES (?)", (version,))
-    for job_id, state in (("job_done", "completed"), ("job_running", "in_progress")):
-        conn.execute(
-            """INSERT INTO jobs (id, provider, model, tier, state, created_at, updated_at,
-               worst_case_finish, turns_expected, metadata, decision_reason, estimate,
-               ledger_counted)
-               VALUES (?, 'fake', 'fake-ok', '2h', ?, 1.0, 2.0, 7201.0, 1, '{}', 't', '{}', ?)""",
-            (job_id, state, 1 if state == "completed" else 0),
-        )
-    usage = '{"input_tokens": 1000, "cached_input_tokens": 200, "output_tokens": 500}'
-    conn.execute(
-        """INSERT INTO turns (job_id, seq, vendor_id, state, target_hours, usage,
-           submitted_at, finished_at, updated_at, ledgered)
-           VALUES ('job_done', 1, 'fake:fake-ok:2h:first:1000:aa', 'completed', 2, ?,
-                   1.0, 1800000000.0, 1800000000.0, 1)""",
-        (usage,),
-    )
-    conn.execute(
-        """INSERT INTO turns (job_id, seq, vendor_id, state, target_hours, usage,
-           submitted_at, next_poll_at, updated_at)
-           VALUES ('job_running', 1, 'fake:fake-ok:2h:first:1000:bb', 'in_progress', 2, ?,
-                   1.0, 1.0, 1.0)""",
-        (usage,),
-    )
-    # The ledger row 1.2 wrote for job_done, with deliberately odd frozen amounts.
-    conn.execute(
-        """INSERT INTO savings_ledger (day, provider, tier, model, jobs, turns,
-           unpriced_turns, input_tokens, cached_input_tokens, output_tokens,
-           thinking_tokens, tool_use_tokens, standard_usd, actual_usd)
-           VALUES ('2027-01-15', 'fake', '2h', 'fake-ok', 1, 1, 0, 1000, 200, 500, 0, 0,
-                   '0.123456', '0.100000')"""
-    )
-    conn.close()
-
-
-def test_migration_6_keeps_frozen_ledger_rows(tmp_path):
-    path = str(tmp_path / "v12.sqlite")
-    _v12_database(path)
-    store = Store(path)
-    assert store.schema_version() == len(MIGRATIONS)
-    (entry,) = store.ledger_entries()
-    assert (entry.turns, entry.jobs) == (1, 1)
-    assert entry.standard_usd == Decimal("0.123456")
-    assert entry.actual_usd == Decimal("0.100000")
-    assert (entry.unconfirmed_turns, entry.unbilled_turns) == (0, 0)
-    assert entry.unconfirmed_standard_usd == entry.unconfirmed_actual_usd == 0
-    (done,) = store.turns_for_job("job_done")
-    assert (done.usage_basis, done.vendor_tier, done.refusal) == (None, None, None)
-    (row,) = _savings_totals(store, None)
-    assert (row["standard_cost_usd"], row["actual_cost_usd"]) == ("0.123456", "0.100000")
-    store.close()
-    # Opening again changes nothing.
-    again = Store(path)
-    assert again.ledger_entries() == [entry]
-    again.close()
-
-
-async def test_pre_13_running_turn_that_fails_locally_is_unconfirmed(
-    make_settings, clock, tmp_path
-):
-    path = str(tmp_path / "v12-running.sqlite")
-    _v12_database(path)
-    vendor = Scripted(clock, [ProviderError("vendor down", status_code=503)])
-    settings = make_settings(BROKER_DB_PATH=path, BROKER_POLL_MAX_FETCH_FAILURES="1")
-    async with running(settings, providers={"fake": vendor}, clock=clock) as (client, app):
-        await app.state.poller.run_once()
-        view = (await client.get("/jobs/job_running", headers=AUTH)).json()
-        assert view["state"] == "failed"
-        assert view["turns"][0]["usage_basis"] == USAGE_INTERIM
-        report = (await client.get("/savings", headers=AUTH)).json()
-        (totals,) = report["totals"]
-        assert totals["turns"] == 1  # only the frozen 1.2 row
-        assert report["unconfirmed"][0]["unconfirmed_turns"] == 1

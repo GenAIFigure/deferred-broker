@@ -32,7 +32,7 @@ from deferred_broker.logging import get_logger, sanitise
 from deferred_broker.pricing import USAGE_FINAL, USAGE_INTERIM, USAGE_UNCOUNTED
 from deferred_broker.providers.base import Provider, ProviderError, TurnStatus
 from deferred_broker.providers.http import LIMIT_NAME
-from deferred_broker.states import ACTIVE, TURN_DONE, JobState, can_transition
+from deferred_broker.states import TURN_DONE, JobState, can_transition
 from deferred_broker.store import Job, Store, Turn
 from deferred_broker.webhooks import WebhookQueue, capped_growth
 
@@ -50,44 +50,136 @@ PROVIDER_MISSING = (
     "configure it again and restart to resume"
 )
 SUBMIT_UNKNOWN = "submit outcome unknown; check the vendor console"
+# Facts only, like every stored error: the continue answer gives the one current
+# instruction (a 409 that names accept_unknown_outcome).
 FOLLOWUP_UNKNOWN = (
     "a follow-up turn was being created when the broker stopped; the vendor may have "
-    "started and billed it, but the broker does not track it; check the vendor console "
-    "before you continue again, with after_turn set to the seq of that failed turn"
+    "started and billed it, but the broker does not track it; check the vendor console"
 )
 # A fetch answer over BROKER_VENDOR_MAX_RESPONSE_BYTES is the same on every fetch until
-# the operator raises the limit. After this many in a row (no fetch that fits between
+# the operator raises the limit. After this many in a row (no other fetch outcome between
 # them) the turn is no longer scheduled; it keeps its state and vendor id, and the turn
 # and the job say so. A restart with a higher limit polls it again (see
 # Poller.resume_oversize_stops). Five fetches at the backoff rate is long enough to rule
 # out one odd answer and short enough not to keep fetching the same large answer.
 OVERSIZE_STOP_AFTER = 5
-# The note the poller keeps in an active turn's error column while it counts oversized
-# answers, and once it stopped polling: the limit used and the count, read back on the
-# next fetch and at startup. A fetch that fits clears it.
-_OVERSIZE_NOTE = re.compile(
-    rf"{LIMIT_NAME}=([0-9]+): (?:oversized fetch ([0-9]+) of [0-9]+|polling stopped after ([0-9]+))"
-)
-_RESUME_PAGE = 200
+# The run and the stop are the turn's own columns (oversize_count, oversize_limit,
+# oversize_stopped). The note below only shows them in the turn's and the job's error;
+# nothing reads a count or a stop back from it, so a write of another error, by a cancel
+# for example, cannot end a stop.
+_OVERSIZE_NOTE = re.compile(rf"{LIMIT_NAME}=[0-9]+: (?:oversized fetch|polling stopped after) ")
+
+
+# The start of the job note after a fetch that was never sent; the next recorded answer
+# replaces it, a status that was read clears it (_record_status).
+_UNSENT_SHOWN = "fetch not sent to the vendor, not counted, still polling"
+
+
+def shows_oversize(error: str | None) -> bool:
+    """True when ``error`` is the note that shows an oversize run or stop."""
+    return _OVERSIZE_NOTE.match(error or "") is not None
+
+
+# How a vendor answer about a turn counts (answer_kind).
+READ = "read"  # a 2xx whose status the adapter read
+OVERSIZED = "oversized"  # a 2xx over BROKER_VENDOR_MAX_RESPONSE_BYTES
+NOT_FOUND = "not_found"  # HTTP 404
+# A call that failed before its request was written (ProviderError.not_sent): the vendor
+# never saw it, so it says nothing about the turn.
+NOT_SENT = "not_sent"
+# Anything else: another HTTP error, a 2xx whose body could not be parsed, a timeout,
+# a transport error or an adapter error.
+FAILED = "failed"
+
+
+def answer_kind(status: TurnStatus | None, error: BaseException | None) -> str:
+    """How a vendor answer about a turn counts, from its HTTP outcome alone.
+
+    ``status_code`` and ``oversized`` are set by the HTTP layer from the response itself
+    (providers/http.py ``vendor_error`` for an HTTP error, ``_too_large`` for a 2xx over
+    the limit), before and apart from any parsing of the body. So a body that cannot be
+    parsed is never counted as a 404, and only a status the adapter read counts as read.
+    """
+    if status is not None:
+        return READ
+    if isinstance(error, ProviderError):
+        if error.oversized:
+            return OVERSIZED
+        if error.not_sent and error.status_code is None:
+            return NOT_SENT
+        if error.status_code == 404:
+            return NOT_FOUND
+    return FAILED
 
 
 @dataclass(frozen=True)
-class OversizeNote:
-    limit: int
-    count: int
-    stopped: bool
+class AnswerCounts:
+    """The runs kept per turn: failed fetches, 404 answers, oversized answers."""
+
+    fetch_failures: int
+    not_found_streak: int
+    oversized: int
 
 
-def oversize_note(error: str | None) -> OversizeNote | None:
-    """The oversize count kept in an active turn's ``error``, if it holds one."""
-    found = _OVERSIZE_NOTE.match(error or "")
-    if found is None:
-        return None
-    counted, stopped = found.group(2), found.group(3)
-    return OversizeNote(
-        limit=int(found.group(1)),
-        count=int(stopped if stopped is not None else counted),
-        stopped=stopped is not None,
+def count_answer(before: AnswerCounts, kind: str) -> AnswerCounts:
+    """The rule for every fetch answer about a turn.
+
+    It applies alike to a fetch result that is recorded and to one dropped because
+    another request holds the job's lock. Each run counts its own kind of answer in a
+    row, and any other answer ends it: a 404 adds to the 404 run and an oversized answer
+    to the oversize run, anything else resets them. Failed fetches count 404s, unparsed
+    answers and errors; a 2xx ends that run, the oversized one included: the vendor
+    answered for the turn, and its own run stops polling (OVERSIZE_STOP_AFTER) instead of
+    failing a turn the vendor still holds. Whether to fail or stop the turn is decided
+    only on a recorded fetch result, under the job's lock. A fetch that was never sent
+    counts nowhere: every run stays as it was. A cancel answer counts by ``count_cancel``.
+    """
+    if kind == NOT_SENT:
+        return before
+    failures = 0 if kind in (READ, OVERSIZED) else before.fetch_failures + 1
+    return AnswerCounts(
+        fetch_failures=failures,
+        not_found_streak=before.not_found_streak + 1 if kind == NOT_FOUND else 0,
+        oversized=before.oversized + 1 if kind == OVERSIZED else 0,
+    )
+
+
+def count_cancel(before: AnswerCounts, kind: str) -> AnswerCounts:
+    """The rule for the answer to a cancel: only what it shows about the turn's existence.
+
+    A cancel is not a fetch, so it adds to no failure or oversize run and ends none. A
+    404 for the vendor id adds to the 404 run; a 2xx (read or over the size limit) shows
+    the vendor still holds the turn and ends it. A cancel that failed (a 5xx, a timeout, a
+    broken connection, an answer that could not be parsed, a cancel never sent) said
+    nothing about the turn and changes nothing.
+    """
+    if kind == NOT_FOUND:
+        streak = before.not_found_streak + 1
+    elif kind in (READ, OVERSIZED):
+        streak = 0
+    else:
+        streak = before.not_found_streak
+    return AnswerCounts(before.fetch_failures, streak, before.oversized)
+
+
+def _counts_before(turn: Turn, limit: int | None) -> AnswerCounts:
+    """The runs stored with ``turn``; the oversize run counts at ``limit`` only."""
+    oversized = turn.oversize_count if turn.oversize_limit == limit else 0
+    return AnswerCounts(turn.fetch_failures, turn.not_found_streak, oversized)
+
+
+# The oversize columns once a run has ended: no count, no limit, no stop.
+_NO_OVERSIZE_RUN: dict[str, object] = {
+    "oversize_count": 0,
+    "oversize_limit": None,
+    "oversize_stopped": False,
+}
+
+
+def _oversize_text(limit: int, count: int, vendor_id: str | None, text: str) -> str | None:
+    return sanitise(
+        f"{LIMIT_NAME}={limit}: oversized fetch {count} of {OVERSIZE_STOP_AFTER} "
+        f"for vendor id {vendor_id}, still polling; {text}"
     )
 
 
@@ -176,6 +268,9 @@ class Poller:
         self.locks = JobLocks()
         self._in_flight: set[int] = set()  # turns with a fetch in progress
         self._repoll: set[int] = set()  # turns poked while their fetch was in flight
+        # The time of the earliest such poke per turn: the fetch does not answer it, so it
+        # stays open, due from that time, when the fetch is recorded.
+        self._repoll_at: dict[int, float] = {}
         # One poll task per turn, started by the dispatcher or run_once. A turn id in
         # here is never started again until its task has finished.
         self._tasks: dict[int, asyncio.Task[None]] = {}
@@ -212,10 +307,11 @@ class Poller:
         """Ask for a fetch of this turn now (inbound webhook); never waits for the job's lock.
 
         Payload content is never trusted: the fetch reads the state from the vendor. The
-        request is stored with the turn (``Store.request_poll``): the next poll is now, and
-        the request stays open until a fetch that started after it is recorded. A lock
-        holder's reschedule cannot push it back (``schedule``), any other later write is
-        undone once the lock is free (``restore_poll_requests``), and a restart keeps it.
+        request is stored with the turn (``Store.request_poll``): the next poll is now at
+        the latest (an earlier due time is kept), and the request stays open until a fetch
+        that started after it is recorded. A lock holder's reschedule cannot push it back
+        (``schedule``), any other later write is undone once the lock is free
+        (``restore_poll_requests``, back to the request time), and a restart keeps it.
         Requests coalesce: several before the fetch make one fetch. It does not wait for
         the job's lock, which a cancel or a follow-up create may hold for up to its own
         time limit, so an inbound delivery is acknowledged at once. Returns False when the
@@ -224,11 +320,14 @@ class Poller:
         current = self._store.get_turn(turn.id)
         if current is None or current.state in TURN_DONE:
             return False
+        now = self._clock()
         if current.id in self._in_flight:
             # The fetch in flight may have left the vendor before this event: it does not
-            # answer the request, and the turn is fetched again once it is recorded.
+            # answer the request, and the turn is fetched again once it is recorded, due
+            # from the time of the earliest such event (poll_turn).
             self._repoll.add(current.id)
-        self._store.request_poll(current.id, self._clock())
+            self._repoll_at[current.id] = min(self._repoll_at.get(current.id, now), now)
+        self._store.request_poll(current.id, now)
         self._wake.set()
         return True
 
@@ -243,14 +342,21 @@ class Poller:
         waited for is left until the lock is free, because its holder may still write the
         turn; a turn with a fetch in flight is left to that fetch. A done turn's request
         is closed, there is nothing left to fetch.
+
+        The next poll goes back to the time of the request, not the time of the scan:
+        due turns are served oldest first, and a move to now on every scan put the turn
+        behind all work that came due since, so under steady load it was never fetched.
         """
         now = self._clock()
         restored = 0
         for turn_id, job_id, done in self._store.open_poll_requests():
             if done:
                 self._store.clear_poll_request(turn_id)
-            elif not self.locks.is_busy(job_id) and turn_id not in self._in_flight:
-                self._store.update_turn(turn_id, next_poll_at=now)
+            elif (
+                not self.locks.is_busy(job_id)
+                and turn_id not in self._in_flight
+                and self._store.restore_poll_request(turn_id, now)
+            ):
                 restored += 1
         return restored
 
@@ -275,9 +381,13 @@ class Poller:
         return count
 
     def reconcile(self) -> int:
-        """Mirror finished turns on jobs a stop left active, and queue their webhooks.
+        """Mirror finished turns on jobs left active, and queue their webhooks.
 
         Call at startup, after ``fail_stale_submits``. Returns the number of jobs fixed.
+        A defensive check: every writer of this release moves a turn to a finished state
+        and its job in one transaction, so a stop cannot leave a job active with its
+        newest vendor turn finished. Only a write outside the broker (a second process,
+        a hand edit, an inconsistent restore) can; the warning below counts such jobs.
         """
         now = self._clock()
         with self._store.transaction():
@@ -294,40 +404,32 @@ class Poller:
     def resume_oversize_stops(self) -> int:
         """Schedule again the turns stopped for an oversized answer, if the limit is higher.
 
-        Call at startup. A stopped turn is found through its job, which carries the same
-        note in ``last_error``; it is polled at once when BROKER_VENDOR_MAX_RESPONSE_BYTES
-        is now above the limit it was stopped with, and stays stopped (with a warning)
-        otherwise. Returns the number of turns scheduled again.
+        Call at startup. A stopped turn is found by its own stop (``oversize_stopped``),
+        whatever its error text says now; it is polled at once when
+        BROKER_VENDOR_MAX_RESPONSE_BYTES is now above the limit it was stopped with, and
+        stays stopped (with a warning) otherwise. A stopped turn that has a next poll (an
+        inbound event asked for one) is left to that fetch. Returns the number of turns
+        scheduled again.
         """
         limit = self._settings.vendor_max_response_bytes
         now = self._clock()
         resumed: list[str] = []
         still: list[str] = []
-        after: tuple[float, str] | None = None
-        while True:
-            page = self._store.list_jobs(
-                states=sorted(ACTIVE, key=lambda s: s.value), after=after, limit=_RESUME_PAGE
-            )
-            for summary in page:
-                head = summary.job
-                if not (head.last_error or "").startswith(f"{LIMIT_NAME}="):
-                    continue
-                turn = self._store.latest_turn(head.id)
-                noted = oversize_note(turn.error) if turn is not None else None
-                if turn is None or noted is None or not noted.stopped:
-                    continue
-                if turn.state in TURN_DONE or turn.next_poll_at is not None:
-                    continue
-                if limit <= noted.limit:
-                    still.append(head.id)
-                    continue
-                with self._store.transaction():
-                    self._store.update_turn(turn.id, error=None, next_poll_at=now, updated_at=now)
-                    self._store.set_job_error(head.id, None, now)
-                resumed.append(head.id)
-            if len(page) < _RESUME_PAGE:
-                break
-            after = (page[-1].job.created_at, page[-1].job.id)
+        for turn in self._store.oversize_stopped_turns():
+            if turn.next_poll_at is not None:
+                continue
+            if turn.oversize_limit is not None and limit <= turn.oversize_limit:
+                still.append(turn.job_id)
+                continue
+            with self._store.transaction():
+                shown = {"error": None} if shows_oversize(turn.error) else {}
+                self._store.update_turn(
+                    turn.id, next_poll_at=now, updated_at=now, **_NO_OVERSIZE_RUN, **shown
+                )
+                job = self._store.get_job(turn.job_id)
+                if job is not None and shows_oversize(job.last_error):
+                    self._store.set_job_error(job.id, None, now)
+            resumed.append(turn.job_id)
         if resumed:
             log.info(
                 "turns stopped for an oversized answer are polled again",
@@ -458,40 +560,117 @@ class Poller:
             if self.locks.is_held(turn.job_id):
                 # A cancel or continue holds the job (up to its own time limit). Do not
                 # make the whole scan wait for it: drop this result and poll again soon.
-                # A poke that came in during the fetch still asks for a poll now; it is
-                # cleared here, or it would stay in _repoll for good.
+                # The answer still counts by the fetch rule (count_dropped); only the
+                # turn's outcome is not recorded. A poke that came in during the fetch still
+                # asks for a poll now; this fetch answered nothing, so its request stays.
                 poked = turn.id in self._repoll
-                self._repoll.discard(turn.id)
+                self._forget_poke(turn.id)
                 soon = 0.0 if poked else self._settings.poll_start_seconds
-                self._store.update_turn(turn.id, next_poll_at=self._clock() + soon)
+                with self._store.transaction():
+                    self.count_dropped(turn.id, status, error)
+                    self._store.update_turn(turn.id, next_poll_at=self._clock() + soon)
                 if poked:
                     self._wake.set()
                 return
             async with self.locks.hold(turn.job_id):
                 self._in_flight.discard(turn.id)
+                # The earliest event that came in while this fetch ran or waited for the
+                # lock: the result may predate it, so it stays open.
+                kept = (
+                    self._repoll_at.get(turn.id, self._clock()) if turn.id in self._repoll else None
+                )
+                self._forget_poke(turn.id)
                 fresh = self._store.get_turn(turn.id)
                 # Re-check under the lock: a cancel may have ended the turn meanwhile.
                 if fresh is None or fresh.state in TURN_DONE:
-                    self._repoll.discard(turn.id)
                     return
                 with self._store.transaction():
-                    if turn.id not in self._repoll:
-                        # This fetch started after every open request, so it answers
-                        # them. Closed first and with the outcome: the reschedule below
-                        # would otherwise keep the next poll at the request time.
-                        self._store.clear_poll_request(turn.id)
+                    # This fetch started after every request that was open when it
+                    # started, so it answers them; a request made while it ran stays open
+                    # at its own time. Retired first and with the outcome, so the
+                    # reschedule below keeps the next poll no later than the kept request.
+                    self._store.retire_poll_request(turn.id, kept)
                     if status is not None:
                         self._record_status(fresh, provider, status)
                     elif error is not None:
                         self._record_error(fresh, provider, error)
-                if turn.id in self._repoll:
-                    self._repoll.discard(turn.id)
-                    again = self._store.get_turn(turn.id)
-                    if again is not None and again.state not in TURN_DONE:
-                        self._store.update_turn(turn.id, next_poll_at=self._clock())
-                        self._wake.set()
+                    if kept is not None:
+                        again = self._store.get_turn(turn.id)
+                        if again is None or again.state in TURN_DONE:
+                            self._store.clear_poll_request(turn.id)
+                        else:
+                            # Due at the kept request's time at the latest, also when the
+                            # outcome above left no next poll (an oversize stop).
+                            self._store.request_poll(turn.id, kept)
+                if kept is not None:
+                    self._wake.set()
         finally:
             self._in_flight.discard(turn.id)
+            # A task cancelled before it recorded anything leaves the stored request open;
+            # the memory of the event goes with it.
+            self._forget_poke(turn.id)
+
+    def _forget_poke(self, turn_id: int) -> None:
+        self._repoll.discard(turn_id)
+        self._repoll_at.pop(turn_id, None)
+
+    def count_dropped(
+        self, turn_id: int, status: TurnStatus | None, error: BaseException | None
+    ) -> None:
+        """Count a fetch result that is dropped because another request holds the job.
+
+        The runs change by the fetch rule (``count_answer``), the turn's state and next
+        poll do not: whether to fail or stop the turn is decided on recorded fetch
+        results only. Safe without the job's lock: the read and the write are one
+        transaction with no await between them, a finished turn is left alone, and its
+        other writers (this turn's single poll task, a cancel holding the lock) never
+        undo these counts.
+        """
+        with self._store.transaction():
+            turn = self._store.get_turn(turn_id)
+            if turn is None or turn.state in TURN_DONE:
+                return
+            kind = answer_kind(status, error)
+            if kind == NOT_SENT:
+                return
+            limit = self._answer_limit(error) if kind == OVERSIZED else None
+            counts = count_answer(_counts_before(turn, limit), kind)
+            fields: dict[str, object] = {
+                "fetch_failures": counts.fetch_failures,
+                "not_found_streak": counts.not_found_streak,
+            }
+            if kind == OVERSIZED and limit is not None and isinstance(error, ProviderError):
+                fields.update(oversize_count=counts.oversized, oversize_limit=limit)
+                if not turn.oversize_stopped:
+                    fields["error"] = _oversize_text(
+                        limit, counts.oversized, turn.vendor_id, error.message
+                    )
+            else:
+                fields.update(_NO_OVERSIZE_RUN)
+                if shows_oversize(turn.error):
+                    fields["error"] = None
+            self._store.update_turn(turn_id, **fields)
+
+    def count_cancel_answer(
+        self, turn_id: int, status: TurnStatus | None, error: BaseException | None
+    ) -> None:
+        """Count the vendor's answer to a cancel of the turn (``count_cancel``).
+
+        Only the 404 run can change. Callers hold the job's lock; a finished turn is left
+        alone.
+        """
+        with self._store.transaction():
+            turn = self._store.get_turn(turn_id)
+            if turn is None or turn.state in TURN_DONE:
+                return
+            counts = count_cancel(_counts_before(turn, None), answer_kind(status, error))
+            if counts.not_found_streak != turn.not_found_streak:
+                self._store.update_turn(turn_id, not_found_streak=counts.not_found_streak)
+
+    def _answer_limit(self, error: BaseException | None) -> int:
+        """The response limit an oversized answer was read with."""
+        limit = error.response_limit if isinstance(error, ProviderError) else None
+        return limit or self._settings.vendor_max_response_bytes
 
     def _record_status(self, turn: Turn, provider: Provider, status: TurnStatus) -> None:
         with self._store.transaction():
@@ -499,11 +678,20 @@ class Poller:
             stale_note = job is not None and job.last_error == sanitise(
                 PROVIDER_MISSING.format(name=job.provider)
             )
-            # An answer that fits ends an oversize count (and a stop an inbound poll undid).
-            oversize = oversize_note(turn.error) is not None
-            if turn.fetch_failures or turn.not_found_streak or stale_note or oversize:
-                self._store.update_turn(turn.id, fetch_failures=0, not_found_streak=0)
-                if oversize:
+            # A status that was read ends every run (count_answer): failed fetches, 404
+            # answers and an oversize run or stop. It also ends the note of a fetch that
+            # was never sent, which changed no run.
+            oversize = turn.oversize_count > 0 or shows_oversize(turn.error)
+            unsent = job is not None and (job.last_error or "").startswith(_UNSENT_SHOWN)
+            if turn.fetch_failures or turn.not_found_streak or stale_note or oversize or unsent:
+                counts = count_answer(_counts_before(turn, None), READ)
+                self._store.update_turn(
+                    turn.id,
+                    fetch_failures=counts.fetch_failures,
+                    not_found_streak=counts.not_found_streak,
+                    **_NO_OVERSIZE_RUN,
+                )
+                if shows_oversize(turn.error):
                     self._store.update_turn(turn.id, error=None)
                 self._store.set_job_error(turn.job_id, None, self._clock())
             self.apply(turn, status)
@@ -519,22 +707,33 @@ class Poller:
 
         The turn fails after ``poll_max_not_found`` vendor 404 answers in a row, or
         after ``poll_max_fetch_failures`` failed fetches in a row of any other kind. An
-        answer over BROKER_VENDOR_MAX_RESPONSE_BYTES is not counted as a failure: the
-        vendor still holds the turn, so it is never failed for that (``_record_oversized``).
+        answer over BROKER_VENDOR_MAX_RESPONSE_BYTES goes to ``_record_oversized`` before
+        either limit is looked at: it is a 2xx, it ends both runs, and the vendor still
+        holds the turn, so it is never failed for that. The runs change by the fetch rule
+        (``count_answer``); any other outcome also ends an oversize run or stop and clears
+        its note. A fetch that was never sent changes no run and is never the reason a
+        turn fails, also when a lowered limit is now below a stored run: the turn is
+        polled again with the backoff.
         """
         settings = self._settings
         now = self._clock()
         text = exc.message if isinstance(exc, ProviderError) else f"{type(exc).__name__}: {exc}"
-        not_found = isinstance(exc, ProviderError) and exc.status_code == 404
-        oversized = isinstance(exc, ProviderError) and exc.oversized
-        failures = turn.fetch_failures + (0 if oversized else 1)
-        streak = turn.not_found_streak + 1 if not_found else 0
+        kind = answer_kind(None, exc)
+        limit = self._answer_limit(exc) if kind == OVERSIZED else None
+        counts = count_answer(_counts_before(turn, limit), kind)
+        if isinstance(exc, ProviderError) and kind == OVERSIZED:
+            self._record_oversized(turn, provider, exc, text, now, counts)
+            return
+        failures = counts.fetch_failures
+        streak = counts.not_found_streak
         log.warning(
             "fetch failed",
             extra={"turn_id": turn.id, "error": sanitise(text), "failures": failures},
         )
         reason: str | None = None
-        if streak >= settings.poll_max_not_found:
+        if kind == NOT_SENT:
+            pass  # the vendor never saw this fetch
+        elif streak >= settings.poll_max_not_found:
             reason = sanitise(
                 f"the vendor answered 404 for this turn {streak} times in a row, so it no "
                 f"longer exists there (for example past its retention period); last error: {text}"
@@ -545,14 +744,16 @@ class Poller:
                 f"(BROKER_POLL_MAX_FETCH_FAILURES={settings.poll_max_fetch_failures}), so the "
                 f"broker stopped polling it; the vendor may still finish it; last error: {text}"
             )
-        if isinstance(exc, ProviderError) and exc.oversized and reason is None:
-            self._record_oversized(turn, provider, exc, text, now)
-            return
+        # Another outcome between oversized answers: they are no longer in a row. A fetch
+        # that was never sent is no outcome and leaves the run as it is.
+        cleared: dict[str, object] = {} if kind == NOT_SENT else dict(_NO_OVERSIZE_RUN)
+        if kind != NOT_SENT and shows_oversize(turn.error):
+            cleared["error"] = None
         with self._store.transaction():
             if reason is not None:
                 # The broker ends the turn, not the vendor: usage kept from an earlier
-                # nonterminal response is interim, also on a turn from before 1.3 that
-                # has no usage_basis yet, so the ledger never counts it as confirmed.
+                # nonterminal response is interim, so the ledger never counts it as
+                # confirmed.
                 self._store.update_turn(
                     turn.id,
                     state=JobState.FAILED,
@@ -563,6 +764,7 @@ class Poller:
                     not_found_streak=streak,
                     updated_at=now,
                     usage_basis=None if turn.usage is None else USAGE_INTERIM,
+                    **_NO_OVERSIZE_RUN,
                 )
                 job = self._store.set_job_state(turn.job_id, JobState.FAILED, now, reason)
                 self._webhooks.enqueue(job, JobState.FAILED, None)
@@ -573,34 +775,60 @@ class Poller:
                 not_found_streak=streak,
                 overdue=self._overdue(turn, provider, True, now),
                 updated_at=now,
+                **cleared,
             )
-            shown = sanitise(f"{text} ({failures} consecutive fetch failure(s), still polling)")
+            if kind == NOT_SENT:
+                shown = sanitise(f"{_UNSENT_SHOWN}: {text}")
+            else:
+                shown = sanitise(f"{text} ({failures} consecutive fetch failure(s), still polling)")
             self._store.set_job_error(turn.job_id, shown, now)
             self.schedule(turn, provider, attempts=turn.poll_attempts + 1)
 
     def _record_oversized(
-        self, turn: Turn, provider: Provider, exc: ProviderError, text: str, now: float
+        self,
+        turn: Turn,
+        provider: Provider,
+        exc: ProviderError,
+        text: str,
+        now: float,
+        counts: AnswerCounts,
     ) -> None:
         """Count an answer over the limit; stop scheduling the turn when it keeps coming.
 
-        The count lives in the turn's error note with the limit it was read with, so a
-        restart keeps it and a different limit starts it again. After
-        ``OVERSIZE_STOP_AFTER`` in a row the turn keeps its state and vendor id but gets
-        no next poll; the turn and the job name the setting, the limit and the vendor id.
-        An inbound event for the turn still asks for one fetch, which stops it again
-        when the answer is still too large.
+        The run is kept in the turn's columns with the limit it was read with, so a
+        restart keeps it and a different limit starts it again; the error note only shows
+        it. After ``OVERSIZE_STOP_AFTER`` in a row (``counts``, by ``count_answer``: any
+        other fetch outcome ends the run) the turn keeps its state and vendor id but gets
+        no next poll, and ``oversize_stopped`` records the stop with its limit; the turn
+        and the job name the setting, the limit and the vendor id. An inbound event for
+        the turn still asks for one fetch, which stops it again when the answer is still
+        too large. Both the failure run and the 404 run end in both cases: an oversized
+        answer is a 2xx for the vendor id, so the vendor still has the turn.
         """
-        limit = exc.response_limit or self._settings.vendor_max_response_bytes
-        noted = oversize_note(turn.error)
-        count = noted.count + 1 if noted is not None and noted.limit == limit else 1
+        limit = self._answer_limit(exc)
+        count = counts.oversized
         overdue = self._overdue(turn, provider, True, now)
+        run = {
+            "fetch_failures": counts.fetch_failures,
+            "not_found_streak": counts.not_found_streak,
+            "oversize_count": count,
+            "oversize_limit": limit,
+        }
         if count < OVERSIZE_STOP_AFTER:
-            note = sanitise(
-                f"{LIMIT_NAME}={limit}: oversized fetch {count} of {OVERSIZE_STOP_AFTER} "
-                f"for vendor id {turn.vendor_id}, still polling; {text}"
+            log.warning(
+                "fetch answer over the limit, still polling",
+                extra={"turn_id": turn.id, "count": count, "limit": limit},
             )
+            note = _oversize_text(limit, count, turn.vendor_id, text)
             with self._store.transaction():
-                self._store.update_turn(turn.id, error=note, overdue=overdue, updated_at=now)
+                self._store.update_turn(
+                    turn.id,
+                    error=note,
+                    overdue=overdue,
+                    updated_at=now,
+                    oversize_stopped=False,
+                    **run,
+                )
                 self._store.set_job_error(turn.job_id, note, now)
                 self.schedule(turn, provider, attempts=turn.poll_attempts + 1)
             return
@@ -611,7 +839,13 @@ class Poller:
         )
         with self._store.transaction():
             self._store.update_turn(
-                turn.id, error=note, next_poll_at=None, overdue=overdue, updated_at=now
+                turn.id,
+                error=note,
+                next_poll_at=None,
+                overdue=overdue,
+                updated_at=now,
+                oversize_stopped=True,
+                **run,
             )
             self._store.set_job_error(turn.job_id, note, now)
         log.warning(

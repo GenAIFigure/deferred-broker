@@ -43,7 +43,9 @@ class Capture:
         return httpx.Response(self.status)
 
 
-def stored_job(store: Store, url: str, job_id: str = "job_1") -> Job:
+def stored_job(store: Store, queue: WebhookQueue, url: str, job_id: str = "job_1") -> Job:
+    """A finished job with the registration submit records for ``url``."""
+    endpoint = endpoint_for(url, queue._settings.webhook_endpoints)
     job = Job(
         id=job_id,
         provider="fake",
@@ -63,6 +65,7 @@ def stored_job(store: Store, url: str, job_id: str = "job_1") -> Job:
         estimate={},
         continuation_id=None,
         last_error=None,
+        webhook_endpoint=endpoint.prefix if endpoint is not None else None,
     )
     store.insert_job(job)
     return job
@@ -120,7 +123,7 @@ async def test_every_listed_key_signs_for_rotation(make_settings):
         BROKER_WEBHOOK_ENDPOINTS=endpoints({"https://b.example.com": [KEY_B, KEY_B_OLD]})
     )
     store, queue = queue_for(s, capture, clock)
-    queue.enqueue(stored_job(store, B_URL), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, B_URL), JobState.COMPLETED, None)
     await queue.run_once()
     [request] = capture.requests
     header = request.headers["webhook-signature"]
@@ -144,10 +147,12 @@ async def test_longest_prefix_wins(make_settings):
     )
     store, queue = queue_for(s, capture, clock)
     queue.enqueue(
-        stored_job(store, "https://a.example.com/tenant/x", "job_t"), JobState.COMPLETED, None
+        stored_job(store, queue, "https://a.example.com/tenant/x", "job_t"),
+        JobState.COMPLETED,
+        None,
     )
     queue.enqueue(
-        stored_job(store, "https://a.example.com/tenantx", "job_a"), JobState.COMPLETED, None
+        stored_job(store, queue, "https://a.example.com/tenantx", "job_a"), JobState.COMPLETED, None
     )
     await queue.run_once()
     by_path = {r.url.path: r for r in capture.requests}
@@ -192,7 +197,7 @@ async def test_removed_endpoint_fails_the_delivery_without_sending(make_settings
     s = make_settings(BROKER_WEBHOOK_ENDPOINTS=endpoints({"https://b.example.com": KEY_B}))
     store, queue = queue_for(s, capture, clock)
     # Submitted while a.example.com was registered; the operator removed it since.
-    queue.enqueue(stored_job(store, A_URL), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, A_URL), JobState.COMPLETED, None)
     await queue.run_once()
     [delivery] = store.deliveries_for_job("job_1")
     assert delivery.state == "failed" and delivery.attempts == 0
@@ -330,7 +335,7 @@ async def test_expired_delivery_is_never_sent(make_settings):
         BROKER_WEBHOOK_MAX_AGE_SECONDS="3600",
     )
     store, queue = queue_for(s, capture, clock)
-    queue.enqueue(stored_job(store, B_URL), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, B_URL), JobState.COMPLETED, None)
     clock.advance(3600)  # the broker was down longer than the maximum age
     await queue.run_once()
     [delivery] = store.deliveries_for_job("job_1")
@@ -347,7 +352,7 @@ async def test_expired_retry_is_not_sent_again(make_settings):
         BROKER_WEBHOOK_MAX_AGE_SECONDS="3600",
     )
     store, queue = queue_for(s, capture, clock)
-    queue.enqueue(stored_job(store, B_URL), JobState.COMPLETED, None)
+    queue.enqueue(stored_job(store, queue, B_URL), JobState.COMPLETED, None)
     await queue.run_once()
     assert len(capture.requests) == 1
     [delivery] = store.deliveries_for_job("job_1")

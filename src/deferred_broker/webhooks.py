@@ -10,10 +10,12 @@ registration (its prefix) that its ``webhook_url`` matched at submit, and every
 delivery of the job is signed with that registration's keys as they are configured
 when the delivery is sent. Every key of the endpoint signs, space-separated, so a
 receiver can rotate. Signing never moves to another registration: when the recorded
-one is removed, a broader prefix that still covers the URL does not take over, and a
-more specific prefix added later does not take over either. A delivery whose
-registration is gone, or that is older than ``BROKER_WEBHOOK_MAX_AGE_SECONDS``, is
-given up without being signed or sent.
+one is removed, a broader prefix that still covers the URL does not take over. When a
+more specific prefix added later covers the URL, the path now belongs to another
+receiver, so the recorded registration does not sign for it either. A delivery whose
+registration is gone or no longer owns the URL, or that is older than
+``BROKER_WEBHOOK_MAX_AGE_SECONDS``, is given up without being signed or sent, with the
+reason recorded.
 
 Each delivery, DNS lookup and connect included, is bounded as a whole by
 ``BROKER_WEBHOOK_TIMEOUT_SECONDS``. Up to ``BROKER_WEBHOOK_CONCURRENCY``
@@ -47,6 +49,7 @@ from deferred_broker.config import (
     WebhookEndpoint,
     endpoint_for,
     registered_endpoint,
+    url_match_key,
     webhook_key,
 )
 from deferred_broker.logging import get_logger, sanitise
@@ -160,33 +163,36 @@ class WebhookQueue:
         self._rand = rand
         self._wake = asyncio.Event()
         self._running: dict[str, asyncio.Task[None]] = {}
-        # Jobs stored before the registration was recorded are bound once, with the
-        # registry of the first start: from then on a removed registration fails their
-        # deliveries like those of newer jobs, instead of a broader prefix signing.
-        if settings.webhook_endpoints:
-            self._store.bind_webhook_endpoints(self._covering_prefix)
-
-    def _covering_prefix(self, url: str) -> str | None:
-        endpoint = endpoint_for(url, self._settings.webhook_endpoints)
-        return endpoint.prefix if endpoint is not None else None
 
     def _signing_endpoint(self, job: Job) -> tuple[WebhookEndpoint | None, str]:
         """The registration that signs for ``job`` now, or None with the reason."""
         endpoints = self._settings.webhook_endpoints
         if job.webhook_endpoint is None:
-            # Not bound (a URL no registration covered at startup): bound now, or not sent.
-            prefix = self._covering_prefix(job.webhook_url or "")
-            if prefix is None:
-                return None, f"webhook_url matches no endpoint in {ENDPOINTS_VAR}; not sent"
-            self._store.bind_webhook_endpoints(lambda _: prefix, job.id)
-            job.webhook_endpoint = prefix
+            # Submit records the registration with every webhook_url. A job without one
+            # has no keys to sign with: never sent, and no registration is guessed from
+            # the URL, which could hand signing to a broader prefix.
+            return None, (
+                f"the job has no recorded webhook endpoint registration in {ENDPOINTS_VAR}; "
+                "not sent"
+            )
         endpoint = registered_endpoint(job.webhook_endpoint, endpoints)
-        if endpoint is None or endpoint_for(job.webhook_url or "", (endpoint,)) is None:
+        if endpoint is None:
             # The operator removed the registration: its keys are gone, and so is the
             # permission to send there. Another prefix covering the URL is not used.
             return None, (
                 "the webhook endpoint this job was submitted under is no longer registered "
                 f"in {ENDPOINTS_VAR}; not sent"
+            )
+        # The recorded registration must still own the URL. When the operator has since
+        # delegated the URL's path to another receiver (a longer prefix with its own
+        # key), that receiver is not the one the event was meant for: neither key signs
+        # and nothing is sent. The registry only changes at a restart and this runs
+        # before every attempt, so a delivery waiting for a retry is caught as well.
+        owner = endpoint_for(job.webhook_url or "", endpoints)
+        if owner is None or url_match_key(owner.prefix) != url_match_key(endpoint.prefix):
+            return None, (
+                f"the webhook_url is now covered by another endpoint in {ENDPOINTS_VAR} "
+                "than the one this job was submitted under; not sent"
             )
         return endpoint, ""
 

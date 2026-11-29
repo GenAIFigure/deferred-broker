@@ -45,6 +45,41 @@ class Usage:
     def total(self) -> int:
         return self.input_tokens + self.output_tokens + self.thinking_tokens + self.tool_use_tokens
 
+    def parts_fit(self) -> bool:
+        """False when a part is larger than the total it is part of.
+
+        Cached and cache-write tokens are parts of ``input_tokens``, and reasoning tokens
+        of ``output_tokens``. Counts that break this contradict each other: no price can
+        be derived from them, so they are never confirmed money.
+        """
+        written = self.cache_write_30m_tokens + self.cache_write_12h_tokens
+        return (
+            self.cached_input_tokens + written <= self.input_tokens
+            and self.reasoning_tokens <= self.output_tokens
+        )
+
+
+# The largest token count accepted for one count of one turn. A count above a trillion
+# tokens per turn is certainly malformed. The bound keeps the ledger's per-day token
+# totals inside SQLite's signed 64-bit integers (about nine million turns at the maximum
+# would be needed to leave that range, where SQLite would silently store a REAL), and a
+# count above SQLite's range could not be written at all and would fail the transaction
+# that records the vendor's answer. Decimal money stays exact at this size.
+MAX_TOKEN_COUNT = 10**12
+
+
+def token_count(value: Any) -> int | None:
+    """A vendor token count as an int, or None when it is not a valid count.
+
+    Valid: an integer from 0 to MAX_TOKEN_COUNT. A bool is not a count (JSON true and
+    false are not numbers, although Python's bool is an int), nor is a float, even one
+    without a fraction. Adapters call this on every count they map into Usage, so
+    Usage itself never holds a count the ledger cannot add or price.
+    """
+    if type(value) is not int or not 0 <= value <= MAX_TOKEN_COUNT:
+        return None
+    return value
+
 
 @dataclass(frozen=True)
 class TurnStatus:
@@ -59,8 +94,10 @@ class TurnStatus:
     vendor_tier: str | None = None
     # A refusal explanation from the model, kept apart from output_text.
     refusal: str | None = None
-    # The adapter's own statement on billing of a final status (pricing.USAGE_UNBILLED or
-    # USAGE_PARTIAL). None: the poller records usage of a final status as billed.
+    # The adapter's own statement on billing of a final status (pricing.USAGE_UNBILLED,
+    # USAGE_PARTIAL, USAGE_UNDOCUMENTED or USAGE_UNCOUNTED). None: the poller records
+    # usage of a final status as billed (USAGE_FINAL), and a final status without usage
+    # as uncounted.
     usage_basis: str | None = None
 
 
@@ -99,6 +136,9 @@ class ProviderError(Exception):
     BROKER_VENDOR_MAX_RESPONSE_BYTES: asking again gives the same result until the
     operator raises the limit, so the poller keeps the turn instead of counting it
     towards failing it. ``response_limit`` is the limit that answer was read with.
+    ``not_sent`` is true when the call failed before any HTTP request existed (for
+    example the credentials could not be refreshed): the vendor cannot have seen or
+    billed it, so a create that ends this way started nothing.
     """
 
     def __init__(
@@ -110,6 +150,7 @@ class ProviderError(Exception):
         vendor_id: str | None = None,
         oversized: bool = False,
         response_limit: int | None = None,
+        not_sent: bool = False,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -118,6 +159,7 @@ class ProviderError(Exception):
         self.vendor_id = vendor_id
         self.oversized = oversized
         self.response_limit = response_limit
+        self.not_sent = not_sent
 
 
 def handle_from_create(

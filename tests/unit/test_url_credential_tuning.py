@@ -1,24 +1,19 @@
 """The opaque URL credential rule: percent-encoded standard base64 secrets are one run
-and refused, commit and content hashes and CamelCase names with digits are accepted,
-``data:`` URLs are content, and the startup scrub of stored rows applies only the
-precise rules, so a false positive of the opaque rule never rewrites a stored job."""
+and refused, commit and content hashes and CamelCase names with digits are accepted, and
+``data:`` URLs are content."""
 
 from __future__ import annotations
 
 import base64
 import json
 import random
-import sqlite3
-from pathlib import Path
 from urllib.parse import quote
 
 import pytest
-from conftest import AUTH, Clock, running
+from conftest import AUTH, running
 
 from deferred_broker.providers.fake import FakeProvider
-from deferred_broker.store import MIGRATIONS, Store
 from deferred_broker.tool_policy import (
-    REDACTED,
     check_tools,
     credential_paths,
     redact_tool_credentials,
@@ -150,103 +145,6 @@ def test_a_known_format_in_prose_is_refused():
         "parameters": {"type": "object"},
     }
     assert credential_paths([tool]) == ["tools[0].description"]
-
-
-@pytest.mark.parametrize(
-    ("tool", "precise"),
-    [
-        (mcp(f"https://mcp.example.com/u/{OPAQUE}/sse"), []),
-        (mcp(f"https://mcp.example.com/sse?s={encoded(B64_40)}"), []),
-        (mcp(f"https://mcp.example.com/{OPENAI_KEY}/sse"), ["tools[0].server_url"]),
-        (mcp("https://user:pass@mcp.example.com/sse"), ["tools[0].server_url"]),
-        (mcp(f"https://mcp.example.com/sse?api_key={OPAQUE}"), ["tools[0].server_url"]),
-        ({"type": "mcp", "server_label": "x", "authorization": "abc"}, ["tools[0].authorization"]),
-        ({"type": "mcp", "server_label": f"Bearer {OPAQUE}"}, ["tools[0].server_label"]),
-    ],
-)
-def test_the_precise_rules_leave_out_only_the_opaque_rule(tool, precise):
-    assert credential_paths([tool], opaque=False) == precise
-    assert credential_paths([tool]) != []  # the submit check refuses all of them
-    if not precise:
-        assert redact_tool_credentials([tool], opaque=False) == [tool]
-
-
-VENDOR_ID = "fake:fake-ok:soonest:first:1800000000000:aa"
-NOW = 1_800_000_000.0
-
-
-def schema_four(path: Path, jobs: dict[str, list]) -> None:
-    """A database with the 1.2.0 schema (version 4) and one finished job per entry."""
-    conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("CREATE TABLE schema_version (version INTEGER)")
-    for version, script in enumerate(MIGRATIONS[:4], start=1):
-        conn.execute("BEGIN")
-        for statement in script.split(";"):
-            if statement.strip():
-                conn.execute(statement)
-        conn.execute("INSERT INTO schema_version VALUES (?)", (version,))
-        conn.execute("COMMIT")
-    for job_id, tools in jobs.items():
-        conn.execute(
-            "INSERT INTO jobs (id, provider, model, tier, state, created_at, updated_at,"
-            " deadline, worst_case_finish, turns_expected, max_output_tokens, instructions,"
-            " webhook_url, metadata, decision_reason, estimate, continuation_id, last_error,"
-            " idempotency_key, tools, vendor_options) VALUES (?, 'fake', 'fake-ok',"
-            " 'soonest', 'completed', ?, ?, NULL, ?, 2, 256, NULL, NULL, '{}', 'r', '{}',"
-            " NULL, NULL, NULL, ?, NULL)",
-            (job_id, NOW, NOW, NOW, json.dumps(tools)),
-        )
-        conn.execute(
-            "INSERT INTO turns (job_id, seq, vendor_id, state, target_hours, submitted_at,"
-            " finished_at, updated_at, max_output_tokens) VALUES (?, 1, ?, 'completed',"
-            " 0.0, ?, ?, ?, 256)",
-            (job_id, VENDOR_ID, NOW, NOW + 1, NOW + 1),
-        )
-    conn.close()
-
-
-def stored(store: Store, job_id: str) -> tuple[list, int]:
-    row = store._conn.execute(
-        "SELECT tools, tools_redacted FROM jobs WHERE id = ?", (job_id,)
-    ).fetchone()
-    return json.loads(row["tools"]), row["tools_redacted"]
-
-
-async def test_the_upgrade_scrub_never_rewrites_on_the_opaque_rule_alone(make_settings, tmp_path):
-    path = tmp_path / "broker.db"
-    opaque_only = [mcp(f"https://mcp.example.com/u/{OPAQUE}/sse")]
-    hex_id = [mcp("https://mcp.example.com/servers/3f2b8c1e9a4d4e2b8f1a7c6d5e4b3a21/mcp")]
-    known = [mcp(f"https://mcp.example.com/{OPENAI_KEY}/sse")]
-    schema_four(path, {"job_opaque": opaque_only, "job_hex": hex_id, "job_known": known})
-
-    store = Store(str(path))
-    assert stored(store, "job_opaque") == (opaque_only, 0)
-    assert stored(store, "job_hex") == (hex_id, 0)
-    tools, flag = stored(store, "job_known")
-    assert flag == 1 and tools == [mcp(f"https://mcp.example.com/{REDACTED}/sse")]
-    store.close()
-
-    clock = Clock(NOW + 60)
-    sent: list[object] = []
-
-    class Recording(FakeProvider):
-        async def continue_(self, previous_vendor_id, request):
-            sent.append(request.tools)
-            return await super().continue_(previous_vendor_id, request)
-
-    settings = make_settings(BROKER_DB_PATH=str(path))
-    providers = {"fake": Recording(speed=1, clock=clock)}
-    async with running(settings, providers=providers, clock=clock) as (client, _):
-        # Job detail applies the full rules to what it shows; the row is unchanged.
-        view = (await client.get("/jobs/job_opaque", headers=AUTH)).json()
-        assert view["tools"] == [mcp(f"https://mcp.example.com/u/{REDACTED}/sse")]
-        assert OPAQUE not in json.dumps(view)
-        body = {"after_turn": 1, "input": "next"}
-        accepted = await client.post("/jobs/job_opaque/continue", json=body, headers=AUTH)
-        assert accepted.status_code == 202, accepted.text
-        assert sent == [tuple(opaque_only)]  # resent exactly as stored
-        refused = await client.post("/jobs/job_known/continue", json=body, headers=AUTH)
-        assert refused.status_code == 409, refused.text
 
 
 WORD_TEXT = (

@@ -141,8 +141,8 @@ async def test_a_google_standard_turn_served_as_deferred_is_not_confirmed_money(
     assert report["totals"] == []
     (row,) = report["unconfirmed"]
     assert (row["provider"], row["tier"], row["unconfirmed_turns"]) == ("google", "standard", 1)
-    assert row["unconfirmed_standard_cost_usd"] == "2.000000"
-    assert row["unconfirmed_tier_cost_usd"] == "2.000000"
+    assert row["partial_estimate_standard_usd"] == "2.000000"
+    assert row["partial_estimate_requested_tier_usd"] == "2.000000"
 
 
 async def test_a_google_standard_turn_without_a_vendor_tier_stays_confirmed(make_settings):
@@ -241,4 +241,4 @@ async def test_an_unbilled_turn_shows_zero_cost_and_zero_savings_in_job_detail(
     assert report["totals"] == []
     (row,) = report["unconfirmed"]
     assert (row["unconfirmed_turns"], row["unbilled_turns"]) == (0, 1)
-    assert row["unconfirmed_standard_cost_usd"] == "0.000000"
+    assert row["partial_estimate_standard_usd"] == "0.000000"

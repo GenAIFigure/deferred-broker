@@ -1,11 +1,10 @@
 """A pending WAL checkpoint is serviced on every start and retried on its own, whether or
-not retention is on, until wal_checkpoint(TRUNCATE) succeeds: erased tool credentials
-and purged content must leave the database files without a manual checkpoint."""
+not retention is on, until wal_checkpoint(TRUNCATE) succeeds: purged content must leave
+the database files without a manual checkpoint."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import sqlite3
 import subprocess
 import sys
@@ -25,64 +24,7 @@ from deferred_broker.retention import Checkpointer
 from deferred_broker.store import Store
 
 NOW = 1_800_000_000.0
-NEEDLE = "SENTINEL-schema4-credential-0123456789abcdef"
-CREDENTIAL_TOOLS = [
-    {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
-    {
-        "type": "mcp",
-        "server_label": "wiki",
-        "server_url": f"https://mcp.example.com/sse?api_key={NEEDLE}",
-        "authorization": NEEDLE,
-        "headers": {"X-Api-Key": NEEDLE},
-    },
-]
 PURGED = "purged-residue-marker-" * 20
-VENDOR_ID = "fake:fake-ok:soonest:first:1800000000000:aa"
-
-
-def build_schema4(path: Path) -> None:
-    """A database as broker 1.2.0 leaves it after a stop: schema version 4 (the migrations
-    of 1.2.0, unchanged since), secure_delete on, WAL mode, a job whose tool declarations
-    hold a credential, and the latest writes still in the -wal file (the process exits
-    without closing, so no checkpoint on close)."""
-    code = textwrap.dedent(
-        f"""
-        import json, os, sqlite3
-        from deferred_broker.store import MIGRATIONS
-        conn = sqlite3.connect({str(path)!r}, isolation_level=None)
-        conn.execute("PRAGMA secure_delete = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("CREATE TABLE schema_version (version INTEGER)")
-        for version, script in enumerate(MIGRATIONS[:4], start=1):
-            conn.execute("BEGIN")
-            for statement in script.split(";"):
-                if statement.strip():
-                    conn.execute(statement)
-            conn.execute("INSERT INTO schema_version VALUES (?)", (version,))
-            conn.execute("COMMIT")
-        conn.execute(
-            "INSERT INTO jobs (id, provider, model, tier, state, created_at, updated_at,"
-            " deadline, worst_case_finish, turns_expected, max_output_tokens, instructions,"
-            " webhook_url, metadata, decision_reason, estimate, continuation_id, last_error,"
-            " idempotency_key, tools, vendor_options, ledger_counted) VALUES ('job_cred',"
-            " 'fake', 'fake-ok', 'soonest', 'queued', ?, ?, NULL, ?, 2, 256, NULL, NULL,"
-            " '{{}}', 'r', '{{}}', NULL, NULL, NULL, ?, NULL, 0)",
-            ({NOW!r}, {NOW!r}, {NOW!r}, json.dumps({CREDENTIAL_TOOLS!r})),
-        )
-        conn.execute(
-            "INSERT INTO turns (job_id, seq, vendor_id, state, target_hours, submitted_at,"
-            " finished_at, updated_at, max_output_tokens, ledgered) VALUES ('job_cred', 1,"
-            " ?, 'completed', 0.0, ?, ?, ?, 256, 0)",
-            ({VENDOR_ID!r}, {NOW!r}, {NOW + 1!r}, {NOW + 1!r}),
-        )
-        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        # 1.2 updates the job row as its turn moves; each update is a new page version.
-        for n in range(3):
-            conn.execute("UPDATE jobs SET state = 'completed', updated_at = ?", ({NOW!r} + n,))
-        os._exit(0)
-        """  # noqa: S608
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, cwd=path.parent)  # noqa: S603
 
 
 def residue(path: Path, needle: str) -> bool:
@@ -125,43 +67,9 @@ async def until(condition, seconds: float = 5.0) -> None:
         await asyncio.sleep(0.02)
 
 
-async def test_a_scrub_blocked_by_a_reader_is_truncated_once_the_reader_ends(tmp_path, monkeypatch):
-    """A reader holds a snapshot across migration 7 on a schema 4 (1.2) database, with
-    retention disabled. The scrub cleans the stored field, but its truncation is blocked
-    and nothing retried it: the credential stayed in the database files after the reader
-    ended. Without any manual checkpoint call, the broker must now remove it from the
-    main file and the WAL once the reader is gone."""
-    monkeypatch.setattr(retention_module, "CHECKPOINT_RETRY_SECONDS", 0.05, raising=False)
-    path = tmp_path / "broker.db"
-    build_schema4(path)
-    assert residue(path, NEEDLE)  # 1.2 left the credential in the files
-
-    reader = sqlite3.connect(path, isolation_level=None)
-    reader.execute("BEGIN")
-    reader.execute("SELECT COUNT(*) FROM jobs").fetchone()
-    async with broker(path) as store:
-        tools = store.get_job("job_cred").tools
-        assert tools is not None and NEEDLE not in json.dumps(tools)
-        # The scrub's truncation is blocked and leaves the pending row behind.
-        assert store.checkpoint_pending()
-        await asyncio.sleep(0.3)  # several retries while the reader still holds its snapshot
-        assert store.checkpoint_pending() and residue(path, NEEDLE)
-
-        reader.execute("COMMIT")
-        reader.close()
-        await until(lambda: not store.checkpoint_pending())
-        # Checked while the broker still runs: closing the last connection would
-        # checkpoint on its own and hide a missing retry.
-        assert not residue(path, NEEDLE) and wal_empty(path)
-
-
-async def test_a_purge_stopped_before_its_checkpoint_is_truncated_on_the_next_start(
-    make_settings, tmp_path
-):
-    """A purge commits a delete batch and the process stops before the checkpoint. The
-    next start has retention disabled: the pending row survived, but no worker serviced
-    it, so the purged text stayed in the files. The start itself must now truncate."""
-    path = tmp_path / "broker.db"
+def stopped_purge(path: Path) -> None:
+    """A purge that committed its deletes and stopped before its checkpoint: the pending
+    row is committed and the purged text is still in the -wal file."""
     code = textwrap.dedent(
         f"""
         import os
@@ -177,7 +85,47 @@ async def test_a_purge_stopped_before_its_checkpoint_is_truncated_on_the_next_st
         os._exit(0)
         """
     )
-    subprocess.run([sys.executable, "-c", code], check=True, cwd=tmp_path)  # noqa: S603
+    subprocess.run([sys.executable, "-c", code], check=True, cwd=path.parent)  # noqa: S603
+
+
+async def test_a_checkpoint_blocked_by_a_reader_is_truncated_once_the_reader_ends(
+    tmp_path, monkeypatch
+):
+    """A reader holds a snapshot while the broker starts with retention disabled and a
+    purge's checkpoint pending. The start's truncation is blocked; without any manual
+    checkpoint call, the broker must remove the purged text from the main file and the
+    WAL once the reader is gone."""
+    monkeypatch.setattr(retention_module, "CHECKPOINT_RETRY_SECONDS", 0.05, raising=False)
+    path = tmp_path / "broker.db"
+    stopped_purge(path)
+    assert residue(path, PURGED)
+
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM jobs").fetchone()
+    async with broker(path) as store:
+        assert store.get_job("job_a") is None
+        # The start's truncation is blocked and leaves the pending row behind.
+        assert store.checkpoint_pending()
+        await asyncio.sleep(0.3)  # several retries while the reader still holds its snapshot
+        assert store.checkpoint_pending() and residue(path, PURGED)
+
+        reader.execute("COMMIT")
+        reader.close()
+        await until(lambda: not store.checkpoint_pending())
+        # Checked while the broker still runs: closing the last connection would
+        # checkpoint on its own and hide a missing retry.
+        assert not residue(path, PURGED) and wal_empty(path)
+
+
+async def test_a_purge_stopped_before_its_checkpoint_is_truncated_on_the_next_start(
+    make_settings, tmp_path
+):
+    """A purge commits a delete batch and the process stops before the checkpoint. The
+    next start has retention disabled: the pending row survived, but no worker serviced
+    it, so the purged text stayed in the files. The start itself must now truncate."""
+    path = tmp_path / "broker.db"
+    stopped_purge(path)
     assert residue(path, PURGED)
 
     async with running(make_settings(BROKER_DB_PATH=str(path))) as (_, app):

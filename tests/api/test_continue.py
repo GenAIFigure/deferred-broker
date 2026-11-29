@@ -196,8 +196,9 @@ async def test_an_unknown_outcome_keeps_the_reservation_and_needs_a_conscious_re
         assert "after_turn 2 with a new Idempotency-Key" in replay.text
         assert len(vendor.previous) == 1
 
-        # The caller names the failed turn: the vendor chains on the last turn it accepted.
-        retry = {"after_turn": 2, "input": "x"}
+        # The caller names the failed turn and accepts that the vendor may have started it:
+        # the vendor chains on the last turn it accepted.
+        retry = {"after_turn": 2, "input": "x", "accept_unknown_outcome": True}
         again = await client.post(url, json=retry, headers={**AUTH, "Idempotency-Key": "answer-2"})
         assert again.status_code == 202
         assert [t["state"] for t in again.json()["turns"]] == ["completed", "failed", "completed"]

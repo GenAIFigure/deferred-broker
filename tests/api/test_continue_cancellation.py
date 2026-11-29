@@ -129,7 +129,9 @@ async def test_a_cancelled_follow_up_create_is_recorded_as_an_unknown_outcome(ma
         turn = store.latest_turn(job_id)
         assert (turn.seq, turn.state, turn.vendor_id) == (2, JobState.FAILED, None)
         assert turn.error.startswith("the outcome of turn 2 is unknown")
-        assert "cancelled" in turn.error and "after_turn 2" in turn.error
+        # The record says what happened; how to continue is in the answers that send
+        # nothing (the replay below), derived from the job as it is then.
+        assert "cancelled" in turn.error and "after_turn" not in turn.error
         assert turn.finished_at == clock()
         job = store.get_job(job_id)
         assert job.state is JobState.COMPLETED
@@ -138,6 +140,7 @@ async def test_a_cancelled_follow_up_create_is_recorded_as_an_unknown_outcome(ma
 
         replay = await client.post(url, json=body, headers=key)
         assert replay.status_code == 409 and "nothing was sent again" in replay.text
+        assert "after_turn 2 with a new Idempotency-Key and accept_unknown_outcome" in replay.text
         stale = await client.post(url, json=body, headers=AUTH)
         assert stale.status_code == 409 and "the latest is turn 2 (failed)" in stale.text
         assert vendor.continued == [first_vendor_id]
