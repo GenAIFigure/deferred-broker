@@ -3,7 +3,7 @@
 # Base images pinned by digest (read from the registries on 2026-11-29).
 # python:3.12-slim is Python 3.12.16 on Debian trixie. Update tag and digest together.
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS build
 COPY --from=ghcr.io/astral-sh/uv:0.13.0@sha256:cdc6093146eb3ff6a40107b38f008b789e050e77ad87865e381d9917da55a168 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -18,7 +18,7 @@ RUN uv sync --locked --no-dev --extra google --no-install-project
 COPY src ./src
 RUN uv sync --locked --no-dev --extra google --no-editable
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 # The pinned base can lag Debian security fixes, so the build applies them here. The
 # trade-off: two builds at different times are no longer identical, because each takes
 # the Debian packages current at its build time. Only the runtime stage needs this; the
